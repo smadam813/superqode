@@ -285,3 +285,7 @@ examples/bench/results/
 
 # Archived release planning is kept outside the public documentation.
 /docs/advanced/release-0.2.30.md
+
+# Scratch workspaces the sandbox tests create beside themselves (the system
+# temp directory is a writable sandbox root, so it cannot show the boundary).
+tests/**/.sandbox-*/

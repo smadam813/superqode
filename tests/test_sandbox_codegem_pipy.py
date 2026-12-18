@@ -218,6 +218,11 @@ async def test_pipy_bash_is_confined_to_the_workspace(workspace, monkeypatch):
 @pytest.mark.asyncio
 async def test_pipy_search_tools_still_work_under_the_sandbox(workspace):
     project = workspace / "project"
+    # Its own repository root, so the search does not apply this repository's
+    # .gitignore, which lists these scratch workspaces.
+    import subprocess
+
+    subprocess.run(["git", "init", "-q", "."], cwd=project, check=True)
     (project / "a.py").write_text("needle = 1\n")
     grep = await create_grep_tool(project).execute("c", {"pattern": "needle"})
     assert "a.py:1: needle = 1" in grep.text or "needle = 1" in grep.text
