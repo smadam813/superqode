@@ -446,9 +446,7 @@ class GitMetadata:
         created: list[Path] = []
         roots = list(self._unpinned())
         for root in self.dirs:
-            modules = root / "modules"
-            if modules.is_dir():
-                roots += [head.parent for head in sorted(modules.rglob("HEAD"))]
+            roots += submodule_git_dirs(root)
         for root in dict.fromkeys(roots):
             pointer = root / "commondir"
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -503,6 +501,34 @@ def _is_commondir_pin(path: Path) -> bool:
         return path.read_text(encoding="utf-8", errors="replace").strip() == COMMONDIR_PIN
     except OSError:
         return False
+
+
+def submodule_git_dirs(gitdir: Path) -> list[Path]:
+    """Git directories of the submodules stored under *gitdir*/modules, nested ones too.
+
+    A git directory holds ``HEAD``, ``objects`` and ``refs`` side by side.
+    Looking for ``HEAD`` alone also finds ``refs/remotes/origin/HEAD`` and
+    ``logs/HEAD``, and a file written next to those is a corrupt ref to git.
+    """
+    found: list[Path] = []
+    pending = [gitdir / "modules"]
+    while pending:
+        modules = pending.pop()
+        try:
+            children = sorted(child for child in modules.iterdir() if child.is_dir())
+        except OSError:
+            continue
+        for child in children:
+            if child.is_symlink():
+                continue
+            if (child / "HEAD").is_file() and (child / "objects").is_dir():
+                if (child / "refs").is_dir():
+                    found.append(child)
+                    pending.append(child / "modules")
+                    continue
+            # A submodule named ``a/b`` lives at modules/a/b.
+            pending.append(child)
+    return found
 
 
 _GIT_CONFIG_NAMES = ("config", "config.worktree")

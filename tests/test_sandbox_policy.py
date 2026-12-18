@@ -259,7 +259,8 @@ def test_commondir_pin_occupies_the_name_and_is_not_tampering(home, project):
 
     _repo(project)
     module = project / ".git/modules/sub"
-    module.mkdir(parents=True)
+    for name in ("objects", "refs"):
+        (module / name).mkdir(parents=True)
     (module / "HEAD").write_text("ref: refs/heads/main\n")
     git = git_metadata(project)
     created = git.pin_commondir()
@@ -295,6 +296,28 @@ def test_commondir_pin_never_follows_a_planted_link(home, project, tmp_path):
     assert git.pin_commondir() == () and not target.exists()
     with pytest.raises(SandboxViolation, match="commondir"):
         git.check_untampered()
+
+
+def test_commondir_pin_stays_out_of_a_submodules_refs(home, project):
+    """`HEAD` also names remote-tracking refs and reflogs; a file beside one is a bad ref."""
+    from superqode.sandbox.policy import git_metadata, submodule_git_dirs
+
+    _repo(project)
+    module = project / ".git/modules/m"
+    nested = module / "modules/deep/er"
+    for gitdir in (module, nested):
+        for name in ("objects", "refs/remotes/origin", "logs/refs/remotes/origin"):
+            (gitdir / name).mkdir(parents=True)
+        for head in ("HEAD", "logs/HEAD", "refs/remotes/origin/HEAD"):
+            (gitdir / head).write_text("ref: refs/heads/main\n")
+        (gitdir / "logs/refs/remotes/origin/HEAD").write_text("")
+    assert submodule_git_dirs(project / ".git") == [module, nested]
+    created = git_metadata(project).pin_commondir()
+    assert sorted(created) == sorted(
+        [project / ".git/commondir", module / "commondir", nested / "commondir"]
+    )
+    assert not list((project / ".git").rglob("refs/**/commondir"))
+    assert not list((project / ".git").rglob("logs/**/commondir"))
 
 
 def test_linked_worktree_pins_the_main_git_directory_only(home, tmp_path):
