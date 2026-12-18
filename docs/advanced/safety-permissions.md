@@ -453,6 +453,39 @@ only when it names that entry exactly, for example `~/.config/gh` and not a
 file inside it. On Linux a state directory must exist before the agent starts:
 create it, or sign in to the agent once outside SuperQode.
 
+### Container mode (experimental)
+
+`--sandbox container` runs the shell tool in a container that sees only the workspace. Everything else, including file tools, MCP servers, peer agents and background shell sessions, stays under the OS sandbox in `workspace-write` mode.
+
+```bash
+superqode --sandbox container
+```
+
+Set a pinned image in your own `~/.superqode.yaml`. Project configuration cannot set it.
+
+```yaml
+sandbox:
+  container:
+    image: python@sha256:<64 hex digits>
+    runtime: docker        # optional: docker or podman
+```
+
+`SUPERQODE_SANDBOX_IMAGE` and `SUPERQODE_SANDBOX_RUNTIME` set the same values for one run.
+
+- **Image.** The image must be pinned by digest, must already be in the local image store and must contain `python3`. SuperQode never pulls an image during a tool call.
+- **Filesystem.** The workspace is mounted read-write at its real path. The root filesystem is read-only and `/tmp` is a temporary filesystem. Your home directory is not mounted.
+- **Environment.** The container gets a fixed minimal environment. No host variable is passed in.
+- **Network.** The container is on an internal network with no route out and no outside DNS. A second small container relays one port to the egress allow-list proxy described in [Network](#network), so the same allow-list applies.
+- **Lifetime.** One container per workspace is created on the first command and removed when SuperQode exits. A command that times out or is cancelled has its whole process tree killed inside the container.
+- **No fallback.** With no image, no runtime or a failed start, the command is refused. It never runs on the host instead.
+
+Limits of this mode:
+
+- Docker on macOS is the only combination that has been run. The Linux path, Podman and Apple Container are untested, and the proxy network is not implemented for Apple Container.
+- Background shell sessions are refused in container mode.
+- `:sandbox container` and `SUPERQODE_SANDBOX=container` are not recognised. Use the command-line flag.
+- Tools installed on your machine are not in the container. Choose an image that has what your project needs.
+
 ### Check the active sandbox
 
 ```bash

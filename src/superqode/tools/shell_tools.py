@@ -101,6 +101,17 @@ class BashTool(Tool):
         if not command.strip():
             return ToolResult(success=False, output="", error="Empty command")
 
+        if ctx.sandbox_backend is None and os.environ.get("SUPERQODE_SANDBOX_CONTAINER"):
+            # ``--sandbox container``: this session's commands run in its
+            # container. No image or no runtime is an error, never a host run.
+            from superqode.sandbox.container_backend import session_backend
+            from superqode.sandbox.policy import SandboxUnavailable
+
+            try:
+                ctx.sandbox_backend = session_backend(ctx.working_directory)
+            except SandboxUnavailable as error:
+                return ToolResult(success=False, output="", error=str(error))
+
         # Models trained on the patch-envelope dialect (GPT-5.x, gpt-oss) often invoke
         # `apply_patch <<EOF` as a shell command. Route that to the real
         # apply_patch tool so the patch applies with validation, workspace
@@ -202,9 +213,7 @@ class BashTool(Tool):
             return ToolResult(success=False, output="", error=str(e))
 
     @staticmethod
-    async def _spawn(
-        command: str, cwd: Path, workspace: Path | None = None, backend: Any = None
-    ):
+    async def _spawn(command: str, cwd: Path, workspace: Path | None = None, backend: Any = None):
         """Spawn a command through the shared sandboxed spawn path.
 
         The isolation policy and the filtered shell environment are applied by

@@ -140,9 +140,161 @@ def test_env_is_minimal_and_never_inherits_host(monkeypatch, tmp_path: Path) -> 
 
 def test_proxy_hook_sets_proxy_variables() -> None:
     env = container_env(proxy_url="http://proxy.internal:3128")
-    for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
         assert env[key] == "http://proxy.internal:3128"
     assert "HTTP_PROXY" not in container_env()
+
+
+def test_proxy_network_argv(tmp_path: Path) -> None:
+    argv = _run("docker", tmp_path, network="proxy", network_name="sbx-net")
+    assert _pairs(argv, "--network") == ["sbx-net"]
+    with pytest.raises(ValueError):
+        _run("docker", tmp_path, network="proxy")
+    with pytest.raises(ValueError):
+        _run("docker", tmp_path, network="host")
+    # Not implemented there: refuse, never start with an ordinary network.
+    with pytest.raises(SandboxUnavailable):
+        _run("apple-container", tmp_path, network="proxy", network_name="sbx-net")
+    assert cb.network_argv("docker", "create", "n") == [
+        "docker",
+        "network",
+        "create",
+        "--internal",
+        "n",
+    ]
+
+
+def test_relay_argv_runs_only_the_relay() -> None:
+    argv = cb.relay_argv(
+        "docker", name="r", image=FAKE, target=("tcp", "host.docker.internal", "4000"), uid=7, gid=8
+    )
+    assert argv[-4:] == ["3128", "tcp", "host.docker.internal", "4000"]
+    assert argv[argv.index(FAKE) - 2 : argv.index(FAKE)] == ["--entrypoint", "python3"]
+    assert argv[argv.index(FAKE) + 1 : argv.index(FAKE) + 4] == ["-I", "-S", "-c"]
+    assert _pairs(argv, "--user") == ["7:8"]
+    assert _pairs(argv, "--cap-drop") == ["ALL"]
+    assert "--read-only" in argv and "--network" not in argv
+    assert not any(flag in argv for flag in ("--mount", "--volume", "--env", "--privileged"))
+    unix = cb.relay_argv(
+        "docker",
+        name="r",
+        image=FAKE,
+        target=("unix", "/run/superqode-egress/p.sock"),
+        socket_dir="/host/dir",
+        host_gateway=False,
+    )
+    assert _pairs(unix, "--mount") == [
+        "type=bind,source=/host/dir,target=/run/superqode-egress,readonly"
+    ]
+    assert "--add-host" not in unix
+    with pytest.raises(ValueError):
+        cb.relay_argv("docker", name="r", image="python:3", target=("tcp", "h", "1"))
+
+
+def test_proxy_start_and_close_sequence(monkeypatch, tmp_path: Path) -> None:
+    from superqode.sandbox import egress_proxy
+
+    cli = FakeCli(None)
+    monkeypatch.setattr(cb, "_cli", cli)
+    monkeypatch.setattr(cb, "detect_runtime", lambda override=None: ("docker", "/bin/docker"))
+    monkeypatch.setattr(cb.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(
+        egress_proxy, "endpoint_for", lambda *a, **k: egress_proxy.Endpoint(4567, None, (), "")
+    )
+    backend = ContainerSandboxBackend(tmp_path, image=FAKE, network="proxy")
+    assert backend.env["HTTPS_PROXY"] == f"http://{backend.relay_name}:3128"
+    backend.start()
+    assert cli.verbs() == ["image", "network", "run", "network", "exec", "run", "exec"]
+    relay, sandbox = [call for call in cli.calls if call[1] == "run"]
+    assert relay[-3:] == ["tcp", "host.docker.internal", "4567"]
+    assert _pairs(sandbox, "--network") == [backend.network_name]
+    backend.close()
+    assert [call[1:] for call in cli.calls[-3:]] == [
+        ["rm", "--force", "--volumes", backend.name],
+        ["rm", "--force", "--volumes", backend.relay_name],
+        ["network", "rm", backend.network_name],
+    ]
+
+
+def test_failed_relay_start_leaves_nothing_and_never_runs_unproxied(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from superqode.sandbox import egress_proxy
+
+    cli = FakeCli({"exec": 1})  # the relay never becomes reachable
+    monkeypatch.setattr(cb, "_cli", cli)
+    monkeypatch.setattr(cb, "detect_runtime", lambda override=None: ("docker", "/bin/docker"))
+    monkeypatch.setattr(
+        egress_proxy, "endpoint_for", lambda *a, **k: egress_proxy.Endpoint(4567, None, (), "")
+    )
+    backend = ContainerSandboxBackend(tmp_path, image=FAKE, network="proxy")
+    with pytest.raises(SandboxUnavailable):
+        backend.start()
+    assert sum(call[1] == "run" for call in cli.calls) == 1  # the relay only
+    assert ["network", "rm", backend.network_name] in [call[1:] for call in cli.calls]
+    assert backend not in cb._LIVE
+
+
+def test_session_backend_is_opt_in_and_fails_closed(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(cb, "_SESSIONS", {})
+    monkeypatch.delenv(cb.CONTAINER_ENV, raising=False)
+    monkeypatch.delenv(cb.IMAGE_ENV, raising=False)
+    assert cb.session_backend(tmp_path) is None
+    monkeypatch.setenv(cb.CONTAINER_ENV, "1")
+    with pytest.raises(SandboxUnavailable, match="no image configured"):
+        cb.session_backend(tmp_path)
+    monkeypatch.setenv(cb.IMAGE_ENV, "python:3.13")
+    with pytest.raises(SandboxUnavailable, match="pinned"):
+        cb.session_backend(tmp_path)
+    monkeypatch.setenv(cb.IMAGE_ENV, FAKE)
+    backend = cb.session_backend(tmp_path)
+    assert backend is cb.session_backend(tmp_path)
+    assert backend.network == "proxy" and backend.root == tmp_path.resolve()
+    # An explicit danger-full-access later in the session turns it off.
+    from superqode.sandbox.policy import set_session_mode
+
+    set_session_mode("danger-full-access")
+    assert cb.session_backend(tmp_path) is None
+
+
+def test_user_config_supplies_the_image(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(cb, "_SESSIONS", {})
+    monkeypatch.setenv(cb.CONTAINER_ENV, "1")
+    monkeypatch.delenv(cb.IMAGE_ENV, raising=False)
+    from superqode.sandbox import policy
+
+    config = tmp_path / "user.yaml"
+    config.write_text(f"sandbox:\n  container:\n    image: {FAKE}\n    runtime: docker\n")
+    monkeypatch.setattr(policy, "_user_config_path", lambda: config)
+    backend = cb.session_backend(tmp_path)
+    assert backend.image == FAKE and backend._runtime_override == "docker"
+
+
+def test_sandbox_flag_container_keeps_the_os_sandbox(monkeypatch) -> None:
+    from superqode.main import _apply_sandbox_flag
+    from superqode.sandbox.policy import MODE_ENV, resolve_policy
+
+    monkeypatch.delenv(cb.CONTAINER_ENV, raising=False)
+    monkeypatch.delenv(MODE_ENV, raising=False)
+    assert _apply_sandbox_flag("container") == "local"
+    assert os.environ[cb.CONTAINER_ENV] == "1"
+    assert resolve_policy().mode == "workspace-write"
+    monkeypatch.delenv(cb.CONTAINER_ENV)
+    monkeypatch.delenv(MODE_ENV)
+
+
+@pytest.mark.asyncio
+async def test_bash_tool_container_mode_without_image_runs_nothing(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cb, "_SESSIONS", {})
+    monkeypatch.setenv(cb.CONTAINER_ENV, "1")
+    monkeypatch.delenv(cb.IMAGE_ENV, raising=False)
+    marker = tmp_path / "ran"
+    ctx = ToolContext(session_id="s", working_directory=tmp_path)
+    result = await BashTool().execute({"command": f"touch {marker}"}, ctx)
+    assert not result.success and "no image configured" in result.error
+    assert not marker.exists()
 
 
 def test_exec_and_remove_argv() -> None:
@@ -280,12 +432,19 @@ def test_reap_stale_only_touches_dead_owners(monkeypatch) -> None:
     def cli(argv, timeout):
         if argv[1] == "ps":
             return subprocess.CompletedProcess(argv, 0, "\n".join(names), "")
-        removed.append(argv[-1])
+        if argv[1:3] == ["network", "ls"]:
+            return subprocess.CompletedProcess(argv, 0, "\n".join(f"{n}-net" for n in names), "")
+        if argv[1] == "network":
+            networks.append(argv[-1])
+        else:
+            removed.append(argv[-1])
         return subprocess.CompletedProcess(argv, 0, "", "")
 
+    networks: list[str] = []
     monkeypatch.setattr(cb, "_cli", cli)
     monkeypatch.setattr(cb, "detect_runtime", lambda override=None: ("docker", "/bin/docker"))
     assert reap_stale() == [names[0]] == removed
+    assert networks == [f"{names[0]}-net"]
 
 
 def test_file_methods_are_confined_to_workspace(tmp_path: Path) -> None:
@@ -540,6 +699,67 @@ def test_network_none_has_only_loopback(runtime: str, workspace: Path) -> None:
     with ContainerSandboxBackend(workspace, image=IMAGE, runtime=runtime) as box:
         assert "eth0" in box.shell("ls /sys/class/net").stdout.split()
         assert box.shell("cat /proc/net/route").stdout.strip().count("\n") >= 1
+
+
+PY_IMAGE = os.environ.get(
+    "SUPERQODE_TEST_SANDBOX_PYTHON_IMAGE",
+    "python@sha256:f45f653bdb4fe612ace86462b88f185fbcd54d2a000bff80be87fc09e1605732",
+)
+_FETCH = (
+    'python3 -c "import sys,urllib.request,urllib.error\n'
+    "try:\n    print(urllib.request.urlopen(sys.argv[1], timeout=15).status)\n"
+    "except urllib.error.HTTPError as e:\n    print('HTTP', e.code)\n"
+    "except Exception as e:\n    print('ERR', e)\" "
+)
+_DIRECT = (
+    'python3 -c "import socket\ns=socket.socket(); s.settimeout(4)\n'
+    "try:\n    s.connect(('1.1.1.1', 443)); print('DIRECT')\n"
+    "except OSError as e:\n    print('blocked', e)\""
+)
+
+
+def _networks(binary: str) -> list[str]:
+    listed = subprocess.run(
+        [binary, "network", "ls", "--format", "{{.Name}}"],
+        env=_REAL_CLIENT_ENV,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    return listed.stdout.split()
+
+
+@pytest.mark.parametrize("kind", ["docker", "podman"])
+def test_proxy_network_reaches_only_the_egress_proxy(kind, workspace, monkeypatch) -> None:
+    """No route out, no outside DNS, and the one way out is the host allow-list proxy.
+
+    Needs no internet: the refusals come from the proxy itself, which shows the
+    path container -> relay -> host proxy is the one in use.
+    """
+    binary = cb.runtime_available(kind)
+    if not binary or cb._cli(cb.image_argv(kind, binary, "inspect", PY_IMAGE), 60).returncode:
+        pytest.skip(f"{kind} is not running here or lacks the pinned python test image")
+    from superqode.sandbox import egress_proxy
+
+    monkeypatch.setattr(cb, "_client_env", lambda: dict(_REAL_CLIENT_ENV))
+    monkeypatch.setenv("EXAMPLE_API_KEY", "sk-host-secret")
+    egress_proxy.clear_denials()
+    box = ContainerSandboxBackend(workspace, image=PY_IMAGE, runtime=kind, network="proxy")
+    try:
+        box.start()
+        assert "blocked" in box.shell(_DIRECT).stdout
+        assert "sk-host-secret" not in box.shell("env").stdout
+        assert box.shell(_FETCH + "http://169.254.169.254/latest/").stdout.strip() == "HTTP 403"
+        assert box.shell(_FETCH + "http://host.docker.internal:22/").stdout.strip() == "HTTP 403"
+        assert "403" in box.shell(_FETCH + "https://not-allow-listed.example/").stdout
+        hosts = {denial.host for denial in egress_proxy.recent_denials()}
+        assert {"169.254.169.254", "not-allow-listed.example"} <= hosts
+        assert {box.name, box.relay_name} <= set(_names(kind))
+    finally:
+        box.close()
+    assert not {box.name, box.relay_name} & set(_names(kind))
+    assert box.network_name not in _networks(binary)
 
 
 def test_container_gone_after_close_and_restartable(runtime: str, workspace: Path) -> None:

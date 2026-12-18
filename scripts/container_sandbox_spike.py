@@ -121,14 +121,18 @@ async def bench(args: argparse.Namespace) -> int:
             print(f"\n{runtime}")
             cold = []
             for _ in range(args.cold_runs):
-                backend = ContainerSandboxBackend(workspace, image=args.image, runtime=runtime)
+                backend = ContainerSandboxBackend(
+                    workspace, image=args.image, runtime=runtime, network=args.network
+                )
                 backend.prepare(pull=args.pull)
                 try:
                     cold.append(_timed(backend.start))
                 finally:
                     backend.close()
             print(f"  cold start x{len(cold)} (run + first exec ready): {_ms(cold)}")
-            with ContainerSandboxBackend(workspace, image=args.image, runtime=runtime) as backend:
+            with ContainerSandboxBackend(
+                workspace, image=args.image, runtime=runtime, network=args.network
+            ) as backend:
                 samples = [_timed(lambda: backend.shell("true")) for _ in range(runs)]
                 print(f"  exec `true` x{runs}:        {_ms(samples)}")
                 first = [
@@ -153,7 +157,10 @@ def main() -> int:
         command.add_argument("--runtime", choices=cb.RUNTIMES)
         command.add_argument("--pull", action="store_true", help="pull the pinned image if absent")
         command.add_argument("-C", "--workspace", default=None)
-    sub.choices["run"].add_argument("--network", choices=("default", "none"), default="default")
+    for name in ("run", "bench"):
+        sub.choices[name].add_argument(
+            "--network", choices=("default", "none", "proxy"), default="default"
+        )
     sub.choices["run"].add_argument("--timeout", type=int, default=300)
     sub.choices["run"].add_argument("command")
     sub.choices["bench"].add_argument("--runs", type=int, default=50)

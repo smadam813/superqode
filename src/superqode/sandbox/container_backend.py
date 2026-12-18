@@ -9,8 +9,17 @@ Supported runtimes, in selection order: Apple Container (macOS 26+, Apple
 Silicon, service running), Docker, Podman. Only the argv differs between them;
 see ``run_argv`` and friends.
 
-Not wired into ``VALID_MODES`` or the CLI. Callers opt in by constructing a
-backend and putting it on ``ToolContext.sandbox_backend``.
+``--sandbox container`` turns it on for a session (see ``session_backend``):
+the shell tool then runs in the container while everything else stays under
+the OS sandbox in ``workspace-write`` mode. Callers can also construct a
+backend and put it on ``ToolContext.sandbox_backend``.
+
+Network modes: ``none`` (no interfaces), ``default`` (the runtime's ordinary
+network, not an allow-list), and ``proxy``. In ``proxy`` mode the container
+joins an internal network with no route out, and a second small container (the
+relay) forwards one port to the host egress proxy, so the allow-list of
+``superqode.sandbox.egress_proxy`` is the only way out. ``proxy`` is
+implemented for Docker and Podman only.
 """
 
 from __future__ import annotations
@@ -23,7 +32,7 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Mapping
 from uuid import uuid4
 
 from superqode.harness.sandbox import (
@@ -37,7 +46,7 @@ from superqode.sandbox.policy import SandboxUnavailable
 
 RUNTIMES = ("apple-container", "docker", "podman")
 NAME_PREFIX = "superqode-sbx-"
-EXEC_ID_VAR = "SUPERQODE_EXEC_ID"
+EXEC_ID_VAR = "SQ_SANDBOX_EXEC_ID"
 CONTAINER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # PID 1 only has to stay alive; every tool call is a separate exec.
 _IDLE = ("sleep", "2147483647")
@@ -64,6 +73,72 @@ _KILL_SCRIPT = (
     "kill -9 ${d#/proc/} 2>/dev/null; found=1; fi; done; "
     "[ $found -eq 0 ] && exit 0; n=$((n+1)); done; exit 1"
 )
+
+RELAY_PORT = 3128
+RELAY_SOCKET_DIR = "/run/superqode-egress"
+CONTAINER_ENV = "SUPERQODE_SANDBOX_CONTAINER"
+IMAGE_ENV = "SUPERQODE_SANDBOX_IMAGE"
+RUNTIME_ENV = "SUPERQODE_SANDBOX_RUNTIME"
+NETWORKS = ("default", "none", "proxy")
+# Runs in the relay container. Standard library only; started with -I -S.
+# argv: PORT tcp HOST PORT | PORT unix PATH
+_RELAY_SOURCE = r"""
+import select, socket, sys, threading
+target = sys.argv[2:]
+def upstream():
+    if target[0] == "unix":
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(target[1])
+        return s
+    s = socket.create_connection((target[1], int(target[2])), 20)
+    s.settimeout(None)
+    return s
+def pump(client):
+    up = None
+    try:
+        up = upstream()
+        peers = {client: up, up: client}
+        while len(peers) == 2:
+            ready, _, _ = select.select(list(peers), [], [], 600)
+            if not ready:
+                break
+            for source in ready:
+                data = source.recv(65536)
+                if data:
+                    peers[source].sendall(data)
+                    continue
+                other = peers.pop(source)
+                try:
+                    other.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                if source is up:
+                    peers.clear()
+                break
+        if len(peers) == 1:
+            (source, other), = peers.items()
+            source.settimeout(30)
+            while True:
+                data = source.recv(65536)
+                if not data:
+                    break
+                other.sendall(data)
+    except OSError:
+        pass
+    finally:
+        for s in (client, up):
+            try:
+                s and s.close()
+            except OSError:
+                pass
+listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("0.0.0.0", int(sys.argv[1])))
+listener.listen(128)
+while True:
+    client, _ = listener.accept()
+    threading.Thread(target=pump, args=(client,), daemon=True).start()
+"""
 
 _LIVE: set["ContainerSandboxBackend"] = set()
 _LIVE_LOCK = threading.Lock()
@@ -150,9 +225,11 @@ def container_env(
     """
     env = {"PATH": CONTAINER_PATH, "HOME": "/tmp", "TERM": "dumb", "LANG": "C.UTF-8"}
     if proxy_url:
-        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            env[key] = proxy_url
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            env[key] = env[key.lower()] = proxy_url
         env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1"
+        # Node only honours the proxy variables for fetch()/http when asked to.
+        env["NODE_USE_ENV_PROXY"] = "1"
     for key, value in (extra or {}).items():
         if not key or "=" in key or "\0" in key or "\0" in value:
             raise ValueError(f"Invalid environment variable name: {key!r}")
@@ -177,16 +254,28 @@ def run_argv(
     workspace: Path,
     env: dict[str, str],
     network: str = "default",
+    network_name: str | None = None,
     cpus: str = "2",
     memory: str = "2G",
     uid: int | None = None,
     gid: int | None = None,
     rootless: bool = False,
 ) -> list[str]:
-    """Argv that creates and starts the detached session container."""
+    """Argv that creates and starts the detached session container.
+
+    ``network="proxy"`` attaches the container to ``network_name`` only, which
+    must be an internal network (see ``network_argv``).
+    """
     require_pinned(image)
-    if network not in ("default", "none"):
-        raise ValueError("network must be 'default' or 'none'")
+    if network not in NETWORKS:
+        raise ValueError("network must be 'default', 'none' or 'proxy'")
+    if network == "proxy" and runtime == "apple-container":
+        raise SandboxUnavailable(
+            "The container sandbox's proxy network is not implemented for Apple Container. "
+            "Use Docker or Podman, or set the network to 'none'."
+        )
+    if network == "proxy" and not network_name:
+        raise ValueError("network='proxy' needs the internal network's name")
     root = str(workspace)
     if not workspace.is_absolute() or any(c in root for c in ",:\n"):
         raise ValueError("Workspace must be an absolute path without ',' or ':'")
@@ -215,6 +304,8 @@ def run_argv(
         ]
         if network == "none":
             argv += ["--network", "none"]
+        elif network == "proxy":
+            argv += ["--network", str(network_name)]
         if runtime == "podman" and rootless:
             # Without this a rootless --user maps to a subordinate uid that
             # cannot write the bind mount.
@@ -229,6 +320,63 @@ def exec_argv(
 ) -> list[str]:
     """Argv that runs one shell line in the session container (same on every runtime)."""
     return [binary, "exec", "--workdir", cwd, *_env_flags(env or {}), name, "sh", "-c", command]
+
+
+def network_argv(binary: str, action: str, name: str) -> list[str]:
+    """Create (internal: no route out, no external DNS) or remove a network."""
+    if action == "create":
+        return [binary, "network", "create", "--internal", name]
+    return [binary, "network", "rm", name]
+
+
+def relay_argv(
+    binary: str,
+    *,
+    name: str,
+    image: str,
+    target: tuple[str, ...],
+    socket_dir: str | None = None,
+    host_gateway: bool = True,
+    uid: int | None = None,
+    gid: int | None = None,
+) -> list[str]:
+    """Argv for the relay: one listening port, forwarded to the host egress proxy.
+
+    The relay is the only thing on the internal network that also has a route
+    out, and the only program in it is ``_RELAY_SOURCE``; model commands never
+    run there. ``target`` is ``("tcp", host, port)`` or ``("unix", path)``.
+    """
+    require_pinned(image)
+    user = f"{os.getuid() if uid is None else uid}:{os.getgid() if gid is None else gid}"
+    argv = [
+        binary,
+        "run",
+        "--detach",
+        "--name",
+        name,
+        "--pull",
+        "never",
+        "--read-only",
+        "--init",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--pids-limit",
+        "256",
+        "--cpus",
+        "1",
+        "--memory",
+        "256M",
+        "--user",
+        user,
+    ]
+    if host_gateway:
+        argv += ["--add-host", "host.docker.internal:host-gateway"]
+    if socket_dir:
+        argv += ["--mount", f"type=bind,source={socket_dir},target={RELAY_SOCKET_DIR},readonly"]
+    argv += ["--entrypoint", "python3", image, "-I", "-S", "-c", _RELAY_SOURCE]
+    return [*argv, str(RELAY_PORT), *target]
 
 
 def remove_argv(runtime: str, binary: str, name: str) -> list[str]:
@@ -286,6 +434,14 @@ def reap_stale(runtime: str | None = None) -> list[str]:
         done = _cli(remove_argv(kind, binary, name), 60)
         if done.returncode == 0 or _gone(done.stderr):
             removed.append(name)
+    if kind != "apple-container":
+        nets = _cli(
+            [binary, "network", "ls", "--filter", f"name=^{NAME_PREFIX}", "--format", "{{.Name}}"],
+            30,
+        )
+        for name in nets.stdout.split() if nets.returncode == 0 else ():
+            if name.startswith(NAME_PREFIX) and not _owner_alive(name):
+                _cli(network_argv(binary, "rm", name), 60)
     return removed
 
 
@@ -356,12 +512,19 @@ class ContainerSandboxBackend(LocalSandboxBackend):
             ),
         )
         self.image = require_pinned(image)
+        if network not in NETWORKS:
+            raise ValueError("network must be 'default', 'none' or 'proxy'")
         self.network = network
         self.cpus = cpus
         self.memory = memory
         self.start_timeout = start_timeout
-        self.env = container_env(env, proxy_url=proxy_url)
         self.name = f"{NAME_PREFIX}{os.getpid()}-{uuid4().hex[:12]}"
+        self.relay_name = f"{self.name}-egress"
+        self.network_name = f"{self.name}-net"
+        if network == "proxy":
+            # The relay is reached by name on the internal network.
+            proxy_url = f"http://{self.relay_name}:{RELAY_PORT}"
+        self.env = container_env(env, proxy_url=proxy_url)
         self._runtime_override = runtime
         self._runtime: tuple[str, str] | None = None
         self._started = False
@@ -388,11 +551,12 @@ class ContainerSandboxBackend(LocalSandboxBackend):
             "workspace": self.root,
             "env": self.env,
             "network": self.network,
+            "network_name": self.network_name if self.network == "proxy" else None,
             "cpus": self.cpus,
             "memory": self.memory,
         }
 
-    def resolve(self, path: str, *, must_exist: bool = True) -> Path:
+    def resolve(self, path: str, *, must_exist: bool = True, write: bool = False) -> Path:
         """Like the local backend, but an absolute path inside the workspace is itself.
 
         The workspace is mounted at its host path, so the model sees and sends
@@ -404,8 +568,8 @@ class ContainerSandboxBackend(LocalSandboxBackend):
                 relative = raw.relative_to(self.root)
             except ValueError as error:
                 raise ValueError(f"Path escapes sandbox root: {path}") from error
-            return super().resolve(str(relative), must_exist=must_exist)
-        return super().resolve(str(path or "."), must_exist=must_exist)
+            return super().resolve(str(relative), must_exist=must_exist, write=write)
+        return super().resolve(str(path or "."), must_exist=must_exist, write=write)
 
     # -- image ---------------------------------------------------------
 
@@ -448,6 +612,8 @@ class ContainerSandboxBackend(LocalSandboxBackend):
             with _LIVE_LOCK:
                 _LIVE.add(self)
             try:
+                if self.network == "proxy":
+                    self._start_relay(runtime, binary)
                 created = _cli(argv, self.start_timeout)
                 if created.returncode:
                     raise SandboxUnavailable(
@@ -466,23 +632,103 @@ class ContainerSandboxBackend(LocalSandboxBackend):
                 raise
             self._started = True
 
+    def _start_relay(self, runtime: str, binary: str) -> None:
+        """Create the internal network and the relay to the host egress proxy.
+
+        The proxy listens on the host's loopback only. Docker Desktop and
+        Podman machine reach it through ``host.docker.internal``; a Linux
+        engine cannot reach the host's loopback from a container, so there
+        the proxy's Unix socket is mounted into the relay instead.
+        """
+        from superqode.sandbox import egress_proxy
+
+        unix = platform.system() == "Linux"
+        try:
+            endpoint = egress_proxy.endpoint_for(unix_socket=unix)
+        except OSError as error:
+            raise SandboxUnavailable(f"The egress proxy could not start: {error}") from error
+        socket_dir = None
+        if unix and endpoint.unix_path:
+            socket_dir = str(Path(endpoint.unix_path).parent)
+            target: tuple[str, ...] = (
+                "unix",
+                f"{RELAY_SOCKET_DIR}/{Path(endpoint.unix_path).name}",
+            )
+        else:
+            target = ("tcp", "host.docker.internal", str(endpoint.port))
+        steps = (
+            ("create the sandbox network", network_argv(binary, "create", self.network_name)),
+            (
+                "start the egress relay",
+                relay_argv(
+                    binary,
+                    name=self.relay_name,
+                    image=self.image,
+                    target=target,
+                    socket_dir=socket_dir,
+                    host_gateway=socket_dir is None,
+                ),
+            ),
+            (
+                "attach the egress relay",
+                [binary, "network", "connect", self.network_name, self.relay_name],
+            ),
+            (
+                # Also proves the image has python3 and the relay is listening.
+                "reach the egress relay",
+                [
+                    binary,
+                    "exec",
+                    self.relay_name,
+                    "python3",
+                    "-I",
+                    "-S",
+                    "-c",
+                    "import socket,time\n"
+                    "for i in range(50):\n"
+                    "    try:\n"
+                    f"        socket.create_connection(('127.0.0.1', {RELAY_PORT}), 2).close()\n"
+                    "        break\n"
+                    "    except OSError:\n"
+                    "        time.sleep(0.1)\n"
+                    "else:\n"
+                    "    raise SystemExit(1)",
+                ],
+            ),
+        )
+        for what, argv in steps:
+            done = _cli(argv, self.start_timeout)
+            if done.returncode:
+                raise SandboxUnavailable(
+                    f"Could not {what} for the {runtime} sandbox "
+                    f"(the image needs python3): {done.stderr.strip()[-400:]}"
+                )
+
     def _remove(self, *, strict: bool) -> None:
         with self._lock:
             self._started = False
             if self._runtime is None:
                 return
             runtime, binary = self._runtime
-            try:
-                done = _cli(remove_argv(runtime, binary, self.name), 60)
-            except (OSError, subprocess.TimeoutExpired) as error:
-                if strict:
-                    raise RuntimeError(f"Sandbox cleanup failed for {self.name}") from error
-                return
-            if done.returncode and not _gone(done.stderr + done.stdout):
-                if strict:
-                    raise RuntimeError(
+            failure: str | None = None
+            cleanup = [remove_argv(runtime, binary, self.name)]
+            if self.network == "proxy" and runtime != "apple-container":
+                cleanup.append(remove_argv(runtime, binary, self.relay_name))
+                cleanup.append(network_argv(binary, "rm", self.network_name))
+            # Every step runs even when an earlier one fails.
+            for argv in cleanup:
+                try:
+                    done = _cli(argv, 60)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    failure = failure or f"Sandbox cleanup failed for {self.name}: {error}"
+                    continue
+                if done.returncode and not _gone(done.stderr + done.stdout):
+                    failure = failure or (
                         f"Could not remove sandbox {self.name}: {done.stderr.strip()[-400:]}"
                     )
+            if failure:
+                if strict:
+                    raise RuntimeError(failure)
                 return
             with _LIVE_LOCK:
                 _LIVE.discard(self)
@@ -652,7 +898,88 @@ class ContainerSandboxBackend(LocalSandboxBackend):
         )
 
 
+# -- session wiring (``--sandbox container``) --------------------------------
+
+_SESSIONS: dict[str, ContainerSandboxBackend] = {}
+_SESSIONS_LOCK = threading.Lock()
+
+
+def _user_setting(key: str) -> str | None:
+    """``sandbox.container.<key>`` from the user's own config, never a project's."""
+    from superqode.sandbox import policy as _policy
+
+    section = _policy._sandbox_section(_policy._user_config_path()).get("container")
+    value = section.get(key) if isinstance(section, Mapping) else None
+    return str(value).strip() if value else None
+
+
+def session_enabled() -> bool:
+    """True when this session asked for the container and has not opted out since.
+
+    ``--sandbox container`` sets ``SUPERQODE_SANDBOX_CONTAINER=1``. A later
+    explicit ``danger-full-access`` (``:sandbox``) turns the container off
+    together with the OS sandbox.
+    """
+    if os.environ.get(CONTAINER_ENV, "").strip() != "1":
+        return False
+    from superqode.sandbox.policy import MODE_DANGER, MODE_OFF, resolve_policy
+
+    return resolve_policy().mode not in (MODE_DANGER, MODE_OFF)
+
+
+def session_backend(workspace: str | Path) -> ContainerSandboxBackend | None:
+    """The session's container for *workspace*, or ``None`` when not enabled.
+
+    One container per workspace per process, created on first use and removed
+    at exit. Raises ``SandboxUnavailable`` (and runs nothing) when the mode is
+    on but no pinned image is configured: there is no fallback to the host.
+    """
+    if not session_enabled():
+        return None
+    root = str(Path(workspace).resolve())
+    with _SESSIONS_LOCK:
+        backend = _SESSIONS.get(root)
+        if backend is not None:
+            return backend
+        image = os.environ.get(IMAGE_ENV, "").strip() or _user_setting("image")
+        if not image:
+            raise SandboxUnavailable(
+                "Container sandbox: no image configured. Set sandbox.container.image in "
+                f"~/.superqode.yaml (or {IMAGE_ENV}) to an image pinned by digest "
+                "(name@sha256:<digest>) that is already in the local image store."
+            )
+        runtime = os.environ.get(RUNTIME_ENV, "").strip() or _user_setting("runtime")
+        try:
+            backend = ContainerSandboxBackend(
+                root, image=image, runtime=runtime or None, network="proxy"
+            )
+        except ValueError as error:
+            raise SandboxUnavailable(f"Container sandbox: {error}") from error
+        _SESSIONS[root] = backend
+        return backend
+
+
+def close_sessions() -> None:
+    """Remove every session container. Also happens at interpreter exit."""
+    with _SESSIONS_LOCK:
+        backends = list(_SESSIONS.values())
+        _SESSIONS.clear()
+    for backend in backends:
+        try:
+            backend.close()
+        except Exception:
+            pass
+
+
 __all__ = [
+    "CONTAINER_ENV",
+    "IMAGE_ENV",
+    "RUNTIME_ENV",
+    "close_sessions",
+    "network_argv",
+    "relay_argv",
+    "session_backend",
+    "session_enabled",
     "ContainerSandboxBackend",
     "ImageMissing",
     "NAME_PREFIX",
