@@ -214,6 +214,7 @@ def _pre_script(project: Path) -> Path:
 
 
 @needs_rg
+@needs_backend
 async def test_file_search_ripgrep_treats_option_like_queries_as_patterns(project, monkeypatch):
     monkeypatch.chdir(project)
     script = _pre_script(project)
@@ -231,6 +232,7 @@ async def test_file_search_ripgrep_treats_option_like_queries_as_patterns(projec
     "query",
     ["'; touch PWNED; echo '", "$(touch PWNED)", "`touch PWNED`", "--include=* -e handler"],
 )
+@needs_backend
 async def test_file_search_grep_fallback_never_reaches_a_shell(project, monkeypatch, query):
     monkeypatch.chdir(project)
     real_which = shutil.which

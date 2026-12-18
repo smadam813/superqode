@@ -176,6 +176,7 @@ def test_readiness_report_names_the_missing_sandbox(project, monkeypatch):
 from test_factory_verification import make_completed, simulated_probes
 
 
+@needs_backend  # make_completed() runs real sandboxed commands first
 def test_post_ship_monitor_does_not_run_without_a_sandbox(project, monkeypatch, simulated_probes):
     from superqode.factory import delivery, monitor_learn, verification
 

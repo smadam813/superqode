@@ -112,7 +112,7 @@ def test_the_backend_declares_no_approvals_or_sandbox():
 def test_the_harness_is_documented():
     doc = (ROOT / "docs" / "advanced" / "pipy.md").read_text(encoding="utf-8")
 
-    assert "Pure host permissions" in doc
+    assert "No approvals" in doc and "OS sandbox" in doc
     assert "SUPERQODE_PIPY_SESSION_DIR" in doc
     assert "core" in doc, "the escape hatch must be documented"
     assert "MIT" in doc, "attribution must be documented"

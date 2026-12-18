@@ -577,7 +577,12 @@ async def test_a_started_agent_cannot_write_outside_the_workspace(workspace, mon
         await client.stop()
 
     report = json.loads(report_path.read_text())
-    assert report == {"inside": "written", "outside": "PermissionError", "secret": "absent"}
+    assert report["outside"] in ("PermissionError", "OSError")  # Seatbelt: EPERM; bwrap: EROFS
+    assert {**report, "outside": "denied"} == {
+        "inside": "written",
+        "outside": "denied",
+        "secret": "absent",
+    }
     assert inside.read_text() == "written"
     assert not outside.exists()
 
@@ -683,9 +688,7 @@ async def test_legacy_manager_agent_cannot_write_outside_the_workspace(workspace
         await asyncio.sleep(0.05)
     import json
 
-    assert json.loads(report.read_text()) == {
-        "inside": "written",
-        "outside": "PermissionError",
-        "secret": "absent",
-    }
+    result = json.loads(report.read_text())
+    assert result.pop("outside") in ("PermissionError", "OSError")  # Seatbelt: EPERM; bwrap: EROFS
+    assert result == {"inside": "written", "secret": "absent"}
     assert not outside.exists()

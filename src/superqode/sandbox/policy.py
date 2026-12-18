@@ -443,6 +443,29 @@ _GIT_CONFIG_NAMES = ("config", "config.worktree")
 _GIT_PROTECTED_NAMES = (*_GIT_CONFIG_NAMES, "hooks", "commondir", "gitdir")
 
 
+def _submodule_git_dir(marker: Path, gitdir: Path) -> list[Path]:
+    """The git directory of a submodule checked out at *marker*'s directory.
+
+    Believed only when it sits under a superproject's ``modules`` directory,
+    outside the workspace, and its own config names this checkout as its
+    worktree. Sandboxed work can write neither.
+    """
+    workspace = marker.parent
+    if "modules" not in gitdir.parts or _is_within(gitdir, workspace):
+        return []
+    try:
+        text = (gitdir / "config").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    for line in text.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip().lower() == "worktree" and value.strip():
+            raw = Path(value.strip())
+            target = _safe_resolve(raw if raw.is_absolute() else gitdir / raw)
+            return [gitdir] if target == _safe_resolve(workspace) else []
+    return []
+
+
 def workspace_git_guard(workspace: Path | str) -> Path | None:
     """The workspace's ``.git`` path when sandboxed work must not write it."""
     marker = _safe_resolve(Path(workspace)) / ".git"
@@ -472,7 +495,7 @@ def _linked_git_dirs(marker: Path) -> list[Path]:
         back = Path((gitdir / "gitdir").read_text(encoding="utf-8").strip())
         common_raw = Path((gitdir / "commondir").read_text(encoding="utf-8").strip())
     except OSError:
-        return []
+        return _submodule_git_dir(marker, gitdir)
     back = _safe_resolve(back if back.is_absolute() else gitdir / back)
     if back != _safe_resolve(marker):
         return []

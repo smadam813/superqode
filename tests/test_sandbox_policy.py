@@ -288,3 +288,25 @@ def test_the_git_directory_itself_cannot_be_replaced(home, project):
     bare.mkdir()
     with pytest.raises(SandboxViolation):
         confine_write(bare / ".git" / "config", bare)
+
+
+def test_a_submodule_checkout_can_write_its_own_git_directory(home, tmp_path):
+    parent = _repo(tmp_path / "super")
+    gitdir = parent / ".git/modules/sub"
+    gitdir.mkdir(parents=True)
+    (gitdir / "HEAD").write_text("ref: refs/heads/main\n")
+    (gitdir / "config").write_text("[core]\n\tworktree = ../../../sub\n")
+    sub = parent / "sub"
+    sub.mkdir()
+    (sub / ".git").write_text("gitdir: ../.git/modules/sub\n")
+    found = policy.git_metadata(sub)
+    assert found.dirs == (gitdir.resolve(),)
+    assert gitdir.resolve() in writable_roots(sub)
+    with pytest.raises(SandboxViolation):
+        confine_write(gitdir / "config", sub)
+
+    # A module directory that names some other checkout is not believed.
+    other = parent / "elsewhere"
+    other.mkdir()
+    (other / ".git").write_text("gitdir: ../.git/modules/sub\n")
+    assert policy.git_metadata(other) == policy.GitMetadata()
