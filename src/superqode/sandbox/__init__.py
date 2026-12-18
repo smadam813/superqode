@@ -6,6 +6,15 @@ from .backends import (
     apply_backend_permissions,
     get_sandbox_capabilities,
 )
+from .policy import (
+    IsolationPolicy,
+    SandboxUnavailable,
+    SandboxViolation,
+    confine_read,
+    confine_write,
+    resolve_policy,
+    set_session_mode,
+)
 from .execution import (
     LOCAL_SANDBOX_BACKENDS,
     POPULAR_CLOUD_SANDBOX_BACKENDS,
@@ -22,6 +31,13 @@ from .execution import (
 )
 
 __all__ = [
+    "IsolationPolicy",
+    "SandboxUnavailable",
+    "SandboxViolation",
+    "confine_read",
+    "confine_write",
+    "resolve_policy",
+    "set_session_mode",
     "SandboxBackend",
     "SandboxCapabilities",
     "SandboxProviderDefinition",

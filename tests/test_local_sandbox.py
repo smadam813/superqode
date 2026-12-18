@@ -17,6 +17,7 @@ from superqode.sandbox.local_sandbox import (
     build_sandboxed_command,
     current_mode,
 )
+from superqode.sandbox.policy import SandboxUnavailable
 
 
 def test_off_mode_does_not_wrap(monkeypatch):
@@ -32,17 +33,88 @@ def test_danger_mode_does_not_wrap(monkeypatch):
     assert plan.applied is False
 
 
-def test_invalid_mode_falls_back_to_off(monkeypatch):
+def test_unset_mode_defaults_to_workspace_write():
+    assert current_mode() == MODE_WORKSPACE_WRITE
+
+
+def test_invalid_mode_falls_back_to_the_confined_default(monkeypatch):
     monkeypatch.setenv("SUPERQODE_SANDBOX", "nonsense")
-    assert current_mode() == MODE_OFF
+    assert current_mode() == MODE_WORKSPACE_WRITE
 
 
-def test_no_backend_degrades_gracefully(monkeypatch):
+def test_no_backend_fails_closed(monkeypatch):
     monkeypatch.setattr(ls, "_backend_for_platform", lambda: "none")
-    plan = build_sandboxed_command("ls", Path("/tmp"), mode=MODE_WORKSPACE_WRITE)
+    with pytest.raises(SandboxUnavailable, match="danger-full-access"):
+        build_sandboxed_command("ls", Path("/tmp"))
+    with pytest.raises(SandboxUnavailable):
+        build_sandboxed_command("ls", Path("/tmp"), mode=MODE_READ_ONLY)
+
+
+def test_no_backend_is_fine_when_the_user_chose_no_sandbox(monkeypatch):
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "none")
+    monkeypatch.setenv("SUPERQODE_SANDBOX", "danger-full-access")
+    plan = build_sandboxed_command("ls", Path("/tmp"))
     assert plan.applied is False
-    assert plan.backend == "none"
     assert plan.argv == ["/bin/sh", "-c", "ls"]
+
+
+def test_unknown_explicit_mode_is_rejected():
+    with pytest.raises(ValueError):
+        build_sandboxed_command("ls", Path("/tmp"), mode="nonsense")
+
+
+def test_seatbelt_profile_denies_credential_reads(monkeypatch):
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "seatbelt")
+    profile = build_sandboxed_command("ls", Path("/work/proj")).argv[2]
+    for name in (".ssh", ".aws", ".superqode/auth.json", "Library/Keychains"):
+        assert f'(deny file-read* file-write* (subpath "{Path.home() / name}"))' in profile
+    # Denies come after the allow rules: in SBPL the last matching rule wins.
+    assert profile.index("(allow file-write*") < profile.index("(deny file-read* file-write*")
+
+
+def test_seatbelt_allow_read_exempts_one_path(monkeypatch):
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "seatbelt")
+    own = Path.home() / ".codex/auth.json"
+    profile = ls.build_sandboxed_argv(["agent"], Path("/work/proj"), allow_read=(own,)).argv[2]
+    assert f'(subpath "{own}"))' not in profile
+    assert f'(subpath "{Path.home() / ".ssh"}"))' in profile
+
+
+def test_seatbelt_extra_writable_is_added(monkeypatch):
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "seatbelt")
+    profile = ls.build_sandboxed_argv(
+        ["agent"], Path("/work/proj"), extra_writable=(Path("/opt/agent-state"),)
+    ).argv[2]
+    assert '(subpath "/opt/agent-state")' in profile
+
+
+def test_bwrap_masks_existing_credential_paths(monkeypatch, tmp_path):
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "bwrap")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".netrc").write_text("machine x")
+    argv = build_sandboxed_command("ls", tmp_path / "proj").argv
+    assert argv[argv.index(str(tmp_path / ".ssh")) - 1] == "--tmpfs"
+    netrc = argv.index(str(tmp_path / ".netrc"))
+    assert argv[netrc - 2 : netrc] == ["--ro-bind", "/dev/null"]
+    # Paths that do not exist are not mounted over.
+    assert str(tmp_path / ".aws") not in argv
+
+
+def test_bwrap_always_isolates_pids_and_drops_capabilities(monkeypatch):
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "bwrap")
+    argv = build_sandboxed_command("ls", Path("/work/proj")).argv
+    assert "--unshare-pid" in argv and "--new-session" in argv
+    assert argv[argv.index("--cap-drop") + 1] == "ALL"
+    assert argv.count("--unshare-pid") == 1
+
+
+def test_status_reports_blocked_when_confinement_is_unavailable(monkeypatch):
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "none")
+    status = ls.sandbox_status()
+    assert status["mode"] == MODE_WORKSPACE_WRITE
+    assert status["active"] is False and status["blocked"] is True
+    assert any(path.endswith(".ssh") for path in status["deny_read"])
 
 
 def test_seatbelt_workspace_write_profile(monkeypatch):

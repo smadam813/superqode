@@ -5,14 +5,15 @@ isolation primitives (macOS Seatbelt ``sandbox-exec`` and Linux Bubblewrap
 ``bwrap``), so even auto-approved commands cannot write outside the project or
 reach the network.
 
-Modes (via ``SUPERQODE_SANDBOX`` env var):
-- ``off`` / ``danger-full-access``: no sandbox (default; opt in for safety).
-- ``workspace-write``: read anywhere, write only to the workspace + temp,
-  network allowed.
-- ``read-only``: read anywhere, write only to temp, network denied.
+Modes (resolved by :mod:`superqode.sandbox.policy`):
+- ``workspace-write`` (default): read anywhere except credential locations,
+  write only to the workspace, temp and package caches.
+- ``read-only``: same reads, write only to temp, network denied.
+- ``off`` / ``danger-full-access``: no sandbox. An explicit user choice.
 
-``build_sandboxed_command`` returns the argv to spawn and whether a sandbox was
-actually applied, so callers degrade gracefully when no backend is available.
+``build_sandboxed_command`` returns the argv to spawn. When the policy asks for
+confinement and this host has no backend it raises :class:`SandboxUnavailable`
+instead of running the command unconfined.
 """
 
 from __future__ import annotations
@@ -24,12 +25,25 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-MODE_OFF = "off"
-MODE_WORKSPACE_WRITE = "workspace-write"
-MODE_READ_ONLY = "read-only"
-MODE_DANGER = "danger-full-access"
+from .policy import (
+    MODE_DANGER,
+    MODE_OFF,
+    MODE_READ_ONLY,
+    MODE_WORKSPACE_WRITE,
+    SandboxUnavailable,
+    VALID_MODES as _VALID_MODES,
+    normalize_mode,
+    resolve_policy,
+    writable_roots,
+)
 
-_VALID_MODES = {MODE_OFF, MODE_WORKSPACE_WRITE, MODE_READ_ONLY, MODE_DANGER}
+UNAVAILABLE_HELP = (
+    "No OS sandbox is available on this host, so the command was not run. "
+    "On Linux install Bubblewrap (bwrap) and enable unprivileged user namespaces; "
+    "macOS uses the built-in sandbox-exec. To run without isolation, the user must "
+    "choose it explicitly: start with --sandbox danger-full-access, use "
+    ":sandbox danger-full-access, or set SUPERQODE_SANDBOX=danger-full-access."
+)
 
 
 @dataclass
@@ -43,9 +57,8 @@ class SandboxPlan:
 
 
 def current_mode() -> str:
-    """Resolve the active sandbox mode from the environment."""
-    mode = os.environ.get("SUPERQODE_SANDBOX", MODE_OFF).strip().lower()
-    return mode if mode in _VALID_MODES else MODE_OFF
+    """The active sandbox mode under the isolation policy."""
+    return resolve_policy().mode
 
 
 def _backend_for_platform() -> str:
@@ -97,6 +110,8 @@ def _seatbelt_profile(
         '  (literal "/dev/stdout")',
         '  (literal "/dev/stderr")',
         '  (literal "/dev/dtracehelper")',
+        '  (literal "/dev/tty")',
+        '  (regex #"^/dev/ttys[0-9]+$")',
         '  (subpath "/dev/fd")',
         ")",
     ]
@@ -125,11 +140,33 @@ def _worker_runtime_roots(controller):
     )
 
 
-def _writable_roots(cwd: Path, mode: str) -> list[Path]:
-    roots = [Path("/tmp"), Path("/private/tmp"), Path("/private/var/folders")]
-    if mode == MODE_WORKSPACE_WRITE:
-        roots.insert(0, cwd.resolve())
-    return [r for r in roots if r]
+def _writable_roots(cwd: Path, mode: str, policy=None, extra=()) -> list[Path]:
+    """Writable directories for *mode*, with resolved aliases for Seatbelt."""
+    from dataclasses import replace
+
+    policy = replace(policy or resolve_policy(cwd), mode=mode)
+    roots: list[Path] = []
+    for root in (*writable_roots(cwd, policy), *(Path(p) for p in extra)):
+        roots.append(root)
+        try:
+            roots.append(root.resolve())
+        except OSError:
+            pass
+    return list(dict.fromkeys(roots))
+
+
+def _denied_paths(policy, cwd: Path, allow_read=()) -> list[Path]:
+    """Policy deny-list plus Factory hidden paths, minus explicit exemptions."""
+    exempt = set()
+    for raw in allow_read:
+        path = Path(raw)
+        exempt.add(path)
+        try:
+            exempt.add(path.resolve())
+        except OSError:
+            pass
+    denied = [*_hidden_paths(), *policy.deny_read]
+    return [path for path in dict.fromkeys(denied) if path not in exempt]
 
 
 def build_sandboxed_command(command: str, cwd: Path, mode: str | None = None) -> SandboxPlan:
@@ -143,9 +180,25 @@ def build_sandboxed_command(command: str, cwd: Path, mode: str | None = None) ->
 
 
 def build_sandboxed_argv(
-    shell_argv: list[str], cwd: Path, mode: str | None = None, *, allow_network: bool | None = None
+    shell_argv: list[str],
+    cwd: Path,
+    mode: str | None = None,
+    *,
+    allow_network: bool | None = None,
+    extra_writable: tuple = (),
+    allow_read: tuple = (),
 ) -> SandboxPlan:
-    mode = (mode or current_mode()).lower()
+    """Plan a sandboxed spawn of *shell_argv*.
+
+    *extra_writable* adds writable directories for this spawn (for example a
+    peer agent's own state directory). *allow_read* exempts paths from the
+    credential deny-list (that agent's own login file). Both are for trusted
+    callers; never pass model-supplied values.
+    """
+    policy = resolve_policy(cwd)
+    if mode is not None and normalize_mode(mode) is None:
+        raise ValueError(f"Unknown sandbox mode {mode!r}")
+    mode = normalize_mode(mode) or policy.mode
     from superqode.factory.protection import worker_boundary
 
     boundary = worker_boundary()
@@ -167,20 +220,19 @@ def build_sandboxed_argv(
                 "(bwrap) and enable unprivileged user namespaces; on macOS use sandbox-exec. "
                 "Run `sq factory operations check --probe` to diagnose this host before retrying."
             )
-        return SandboxPlan(
-            argv=shell_argv, applied=False, backend="none", reason="no sandbox backend available"
-        )
+        raise SandboxUnavailable(UNAVAILABLE_HELP)
 
     if allow_network is None:
         allow_network = mode == MODE_WORKSPACE_WRITE
     cwd = Path(cwd)
-    hidden = _hidden_paths()
+    hidden = _denied_paths(policy, cwd, allow_read)
+    writable = _writable_roots(cwd, mode, policy, extra_writable)
 
     if backend == "seatbelt":
         profile = _seatbelt_profile(
             cwd,
             allow_network=allow_network,
-            writable=_writable_roots(cwd, mode),
+            writable=writable,
             hidden=hidden,
             boundary=boundary,
         )
@@ -189,17 +241,13 @@ def build_sandboxed_argv(
 
     # Linux bubblewrap: read-only bind the whole FS, rebind writable roots rw.
     argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    # Own PID namespace (no signalling or inspecting host processes), no
+    # capabilities, and a new session so the child cannot push input into the
+    # caller's terminal.
+    argv += ["--unshare-pid", "--new-session", "--cap-drop", "ALL"]
     if boundary:
         worker, controller, _ = boundary
-        argv += [
-            "--unshare-pid",
-            "--unshare-user",
-            "--unshare-ipc",
-            "--unshare-uts",
-            "--new-session",
-            "--cap-drop",
-            "ALL",
-        ]
+        argv += ["--unshare-user", "--unshare-ipc", "--unshare-uts"]
         argv += ["--tmpfs", str(controller)]
         for runtime in _worker_runtime_roots(controller):
             argv += ["--ro-bind", str(runtime), str(runtime)]
@@ -207,6 +255,13 @@ def build_sandboxed_argv(
     if mode == MODE_WORKSPACE_WRITE:
         resolved = str(cwd.resolve())
         argv += ["--bind", resolved, resolved]
+        # Caches and user-granted roots. /tmp is already a private tmpfs.
+        for root in writable:
+            text = str(root)
+            if text == resolved or text.startswith(("/tmp", "/private/", "/var/tmp")):
+                continue
+            if root.is_dir() and root.resolve() == root:
+                argv += ["--bind", text, text]
     if boundary:
         metadata = boundary[0] / ".git"
         argv += ["--ro-bind", str(metadata), str(metadata)]
@@ -224,13 +279,20 @@ def build_sandboxed_argv(
 
 def sandbox_status() -> dict:
     """Diagnostics summary for the local sandbox."""
-    mode = current_mode()
+    policy = resolve_policy()
+    mode = policy.mode
     backend = _backend_for_platform()
     return {
         "mode": mode,
+        "source": policy.source,
         "backend": backend,
         "available": backend != "none",
         "active": mode not in (MODE_OFF, MODE_DANGER) and backend != "none",
+        # Confinement is required but cannot be applied: commands are refused.
+        "blocked": mode not in (MODE_OFF, MODE_DANGER) and backend == "none",
+        "deny_read": [str(path) for path in policy.deny_read],
+        "writable": [str(path) for path in writable_roots(Path.cwd(), policy)],
+        "allowed_hosts": list(policy.allowed_hosts),
     }
 
 

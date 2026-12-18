@@ -4,13 +4,16 @@ Filtering the environment passed to model-initiated commands means a
 prompt-injected ``env`` or ``printenv`` can't exfiltrate API keys.
 Opt-in, to preserve existing workflows:
 
-- ``SUPERQODE_SHELL_ENV_POLICY`` unset/``inherit`` — full environment
-  (today's behavior).
-- ``SUPERQODE_SHELL_ENV_POLICY=filter-secrets`` — drop variables whose
-  names look secret-bearing (``*KEY*``, ``*TOKEN*``, ``*SECRET*``,
-  ``*PASSWORD*``, ``*CREDENTIAL*``, ``*AUTH*``...), except a small set the
-  agent legitimately needs and anything listed in
-  ``SUPERQODE_SHELL_ENV_ALLOW`` (comma-separated names).
+- ``filter-secrets`` (default) — drop variables whose names look
+  secret-bearing (``*KEY*``, ``*TOKEN*``, ``*SECRET*``, ``*PASSWORD*``,
+  ``*CREDENTIAL*``, ``*AUTH*``...), except a small set the agent legitimately
+  needs and anything listed in ``SUPERQODE_SHELL_ENV_ALLOW``
+  (comma-separated names).
+- ``SUPERQODE_SHELL_ENV_POLICY=inherit`` — the user's explicit opt-out: pass
+  the full environment.
+
+A governance bundle can require ``filter-secrets``. It cannot loosen the
+policy to ``inherit``, because bundles are loaded from project files.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from superqode.herdr import child_env
 
 POLICY_ENV = "SUPERQODE_SHELL_ENV_POLICY"
 ALLOW_ENV = "SUPERQODE_SHELL_ENV_ALLOW"
+DEFAULT_POLICY = "filter-secrets"
 
 _SECRET_NAME_RE = re.compile(
     r"(API_?KEY|ACCESS_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_?KEY|AUTH)",
@@ -46,11 +50,11 @@ def env_policy() -> str:
         from superqode.governance import active_governance
 
         bundle = active_governance()
-        if bundle is not None and bundle.shell_env:
-            return bundle.shell_env.strip().lower()
+        if bundle is not None and bundle.shell_env.strip().lower() == "filter-secrets":
+            return "filter-secrets"
     except Exception:
         pass
-    return os.environ.get(POLICY_ENV, "").strip().lower() or "inherit"
+    return os.environ.get(POLICY_ENV, "").strip().lower() or DEFAULT_POLICY
 
 
 def _allowlist() -> set:
@@ -61,9 +65,9 @@ def _allowlist() -> set:
 def build_shell_env(base: Optional[Dict[str, str]] = None) -> Optional[Dict[str, str]]:
     """Environment for model-spawned shell commands.
 
-    Returns None under the default inherit policy (callers pass env=None so
-    the child inherits, preserving exact current behavior), or a filtered
-    copy under ``filter-secrets``. Herdr pane variables are always removed.
+    Returns a filtered copy under the default ``filter-secrets`` policy, or
+    None under an explicit ``inherit`` (callers pass env=None so the child
+    inherits). Herdr pane variables are always removed.
     """
     if any(key.startswith("HERDR_") for key in (os.environ if base is None else base)):
         base = child_env(base)

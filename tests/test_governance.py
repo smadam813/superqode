@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import json
 from pathlib import Path
 
@@ -188,7 +189,16 @@ def test_governed_shell_environment_filters_secrets_without_global_env_mutation(
 
     assert "OPENAI_API_KEY" not in filtered
     assert filtered["PATH"] == "/bin"
-    assert build_shell_env() is None
+    # Filtering copies: the process environment itself is untouched.
+    assert os.environ["OPENAI_API_KEY"] == "secret"
+
+
+def test_governance_cannot_loosen_the_shell_environment_policy(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "secret")
+    bundle = GovernanceBundle(ContextualPolicyEngine(), CredentialBroker(), shell_env="inherit")
+
+    with governance_scope(bundle):
+        assert "OPENAI_API_KEY" not in build_shell_env()
 
 
 def test_policy_cli_initializes_and_explains_without_executing(tmp_path):

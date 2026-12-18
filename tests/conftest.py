@@ -28,6 +28,22 @@ def _isolate_systemone_env(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_sandbox_policy(tmp_path, monkeypatch):
+    """Resolve the isolation policy from compiled defaults, not this machine.
+
+    A developer's ``SUPERQODE_SANDBOX``, ``~/.superqode.yaml`` or an earlier
+    test's ``:sandbox`` choice must not decide whether commands are confined.
+    Tests that want another mode set it themselves.
+    """
+    from superqode.sandbox import policy
+
+    for key in ("SUPERQODE_SANDBOX", "SUPERQODE_SHELL_ENV_POLICY", "SUPERQODE_SHELL_ENV_ALLOW"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(policy, "_user_config_path", lambda: tmp_path / "no-user-config.yaml")
+    monkeypatch.setattr(policy, "_session", policy._Session())
+
+
+@pytest.fixture(autouse=True)
 def _default_connect_menu(monkeypatch):
     """Keep connect IA on the compiled default unless a test opts out.
 

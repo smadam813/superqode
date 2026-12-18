@@ -16,8 +16,14 @@ from superqode.tools.shell_tools import BashTool
 # ----------------------------------------------------------- env policy
 
 
-def test_env_inherit_by_default(monkeypatch):
+def test_env_filters_secrets_by_default(monkeypatch):
     monkeypatch.delenv(POLICY_ENV, raising=False)
+    monkeypatch.setenv("EXAMPLE_API_KEY", "sk-secret")
+    assert "EXAMPLE_API_KEY" not in build_shell_env()
+
+
+def test_env_inherit_is_an_explicit_opt_out(monkeypatch):
+    monkeypatch.setenv(POLICY_ENV, "inherit")
     assert build_shell_env() is None  # callers inherit verbatim
 
 
