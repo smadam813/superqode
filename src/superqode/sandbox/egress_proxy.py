@@ -33,12 +33,20 @@ sandbox of a spawn permits that spawn's listener only, so which scope a
 connection belongs to is decided by the kernel, not by anything the sandboxed
 process sends. The default scope, with no extra hosts, serves everything else.
 
+Outbound proxies. When this process is itself configured to use an HTTP proxy
+(``HTTPS_PROXY`` and friends, or the macOS system setting), allowed requests
+are passed on to that proxy, exactly as an unsandboxed command would do. The
+allow-list still decides first.
+
 Whatever the allow-list says, a destination is always refused when any address
 it resolves to is loopback, private (RFC 1918, IPv6 unique-local), link-local
 (which covers the cloud metadata address 169.254.169.254), carrier-grade NAT,
 multicast, unspecified or otherwise not globally routable. The addresses that
 were checked are the addresses that get dialled, so a second DNS answer cannot
-swap in a private target.
+swap in a private target. Behind an outbound proxy that proxy does the final
+lookup; a name that resolves here is still checked here. The one exception to
+the loopback rule is a port a trusted caller names for one spawn
+(``loopback_ports``: a local model server, SuperQode's own tool bridge).
 
 Nothing here logs credentials, request bodies, headers or URLs. Denials are
 recorded as host, port, time and reason only.
@@ -48,19 +56,23 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import base64
 import ipaddress
 import logging
 import os
 import re
 import shutil
 import socket
+import stat
 import tempfile
 import threading
 import time
+import urllib.request
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from .policy import IsolationPolicy, resolve_policy
 
@@ -203,7 +215,10 @@ def blocked_address_kind(address: str | ipaddress.IPv4Address | ipaddress.IPv6Ad
         if ip.teredo:
             embedded.extend(ip.teredo)
         if ip in _NAT64:
-            embedded.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+            # The translated address decides alone: Python calls the whole
+            # prefix "reserved", but it is how an IPv6-only network reaches
+            # public IPv4 hosts.
+            return blocked_address_kind(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
         for inner in embedded:
             if inner is not None and (kind := blocked_address_kind(inner)):
                 return kind
@@ -345,6 +360,7 @@ def check_host(
     resolver: Resolver | None = None,
     enforce_allow_list: bool = True,
     extra_hosts: Iterable[str] = (),
+    via_proxy: bool = False,
 ) -> Decision:
     """Decide whether ``host:port`` may be contacted. Pure apart from *resolver*.
 
@@ -357,6 +373,10 @@ def check_host(
     listed is never even looked up. An allowed name is then resolved and every
     address it maps to must be public; the caller must connect to
     ``Decision.addresses`` rather than resolve again.
+
+    *via_proxy* says an outbound proxy will carry the request. Some networks
+    let only that proxy resolve public names, so a failed lookup here is then
+    no refusal, and ``Decision.addresses`` may be empty.
     """
     name = normalize_host(host)
     try:
@@ -385,11 +405,73 @@ def check_host(
 
     addresses = tuple(dict.fromkeys(str(a) for a in (resolver or system_resolver)(name, port)))
     if not addresses:
+        if via_proxy and not _local_only_name(name):
+            return Decision(True, name, port)
         return Decision(False, name, port, REASON_UNRESOLVABLE)
     for address in addresses:
         if kind := blocked_address_kind(address.split("%", 1)[0]):
             return Decision(False, name, port, REASON_BLOCKED_ADDRESS, kind)
     return Decision(True, name, port, addresses=addresses)
+
+
+def _local_only_name(name: str) -> bool:
+    """Names that never belong to a public host, such as a metadata service's."""
+    return "." not in name or name.endswith((".local", ".localhost", ".internal"))
+
+
+# --------------------------------------------------------------------------
+# The host's own outbound proxy
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class OutboundProxy:
+    """The HTTP proxy this machine is configured to reach the internet through."""
+
+    host: str
+    port: int
+    tls: bool = False
+    #: ``Proxy-Authorization`` value, or "". Never logged.
+    authorization: str = ""
+
+
+def _parse_proxy(url: str) -> OutboundProxy | None:
+    try:
+        parts = urlsplit(url if "://" in url else "http://" + url)
+        scheme, host = parts.scheme.lower(), parts.hostname
+        port = parts.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    if scheme not in ("http", "https") or not host:
+        return None  # SOCKS is not supported; the connection is made directly.
+    authorization = ""
+    if parts.username is not None:
+        pair = f"{unquote(parts.username)}:{unquote(parts.password or '')}"
+        authorization = "Basic " + base64.b64encode(pair.encode("utf-8")).decode("ascii")
+    return OutboundProxy(host, port, scheme == "https", authorization)
+
+
+def outbound_proxies() -> dict[str, str]:
+    """This process's usable proxy settings: URL scheme to proxy URL."""
+    configured = urllib.request.getproxies()
+    found = {}
+    for scheme in ("http", "https"):
+        for url in (configured.get(scheme), configured.get("all")):
+            if url and _parse_proxy(url) is not None:
+                found[scheme] = url
+                break
+    return found
+
+
+def outbound_proxy(scheme: str, host: str, port: int) -> OutboundProxy | None:
+    """The proxy a request to ``host:port`` goes through, or None for direct.
+
+    Honours ``NO_PROXY``. May block briefly on macOS; call it off the loop.
+    """
+    url = outbound_proxies().get(scheme)
+    if url is None or urllib.request.proxy_bypass(f"{host}:{port}"):
+        return None
+    return _parse_proxy(url)
 
 
 # --------------------------------------------------------------------------
@@ -470,6 +552,8 @@ def clear_denials() -> None:
 _MAX_HEAD = 64 * 1024
 _HEAD_TIMEOUT = 30.0
 _CONNECT_TIMEOUT = 20.0
+#: Head start each address gets before the next one is tried alongside it.
+_ATTEMPT_DELAY = 0.25
 _HALF_CLOSE_GRACE = 30.0
 _HOP_HEADERS = {"proxy-connection", "proxy-authorization", "connection", "keep-alive"}
 
@@ -482,6 +566,7 @@ class _Scope:
 
     label: str
     hosts: tuple[str, ...]
+    loopback_ports: tuple[int, ...] = ()
     port: int | None = None
     unix_path: str | None = None
 
@@ -526,7 +611,7 @@ class EgressProxy:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._servers: list[asyncio.AbstractServer] = []
-        self._scopes: dict[tuple[str, tuple[str, ...]], _Scope] = {}
+        self._scopes: dict[tuple, _Scope] = {}
         self._default = _Scope("", ())
         self._socket_dir: str | None = None
         self.pid: int | None = None
@@ -563,27 +648,35 @@ class EgressProxy:
         return self
 
     def endpoint(
-        self, extra_hosts: Iterable[str] = (), *, label: str = "", unix_socket: bool = False
+        self,
+        extra_hosts: Iterable[str] = (),
+        *,
+        label: str = "",
+        unix_socket: bool = False,
+        loopback_ports: Iterable[int] = (),
     ) -> Endpoint:
         """The listener for a spawn allowed *extra_hosts* beyond the allow-list.
 
-        Starts the proxy if needed. Spawns with the same label and hosts share
-        a listener; no extra hosts and no label is the default scope.
+        *loopback_ports* are ports on this machine's loopback that spawn may
+        also reach. Starts the proxy if needed. Spawns with the same label and
+        allowances share a listener; with none of them it is the default scope.
         """
+        ports = tuple(sorted({int(port) for port in loopback_ports}))
         hosts = tuple(
             sorted({str(host).strip().lower() for host in extra_hosts if str(host).strip()})
         )
         with self._lock:
             if not self.running:
                 self._start_thread()
-            if not hosts and not label:
+            if not hosts and not label and not ports:
                 scope = self._default
             else:
-                scope = self._scopes.get((label, hosts))
+                key = (label, hosts, ports)
+                scope = self._scopes.get(key)
                 if scope is None:
-                    scope = _Scope(label, hosts)
+                    scope = _Scope(label, hosts, ports)
                     scope.port = self._call(self._open_tcp(scope))
-                    self._scopes[(label, hosts)] = scope
+                    self._scopes[key] = scope
             if unix_socket and scope.unix_path is None:
                 scope.unix_path = self._call(self._open_unix(scope))
             assert scope.port is not None
@@ -653,7 +746,10 @@ class EgressProxy:
 
     async def _open_unix(self, scope: _Scope) -> str:
         if self._socket_dir is None:
-            self._socket_dir = tempfile.mkdtemp(prefix="sq-egress-")
+            root = prepare_socket_root()
+            if root is None:
+                raise OSError(f"cannot create {socket_root()}")
+            self._socket_dir = tempfile.mkdtemp(prefix="s-", dir=root)
         path = os.path.join(self._socket_dir, f"proxy-{scope.port}.sock")
         server = await asyncio.start_unix_server(self._handler(scope), path, limit=_MAX_HEAD)
         os.chmod(path, 0o600)
@@ -690,32 +786,103 @@ class EgressProxy:
 
     # -- request handling ----------------------------------------------------
 
-    async def _decide(self, scope: _Scope, host: str, port: int) -> Decision:
+    async def _decide(
+        self, scope: _Scope, host: str, port: int, scheme: str
+    ) -> tuple[Decision, OutboundProxy | None]:
+        if port in scope.loopback_ports and normalize_host(host) in _LOOPBACK_NAMES:
+            # Named by the trusted caller that started this spawn.
+            return Decision(True, host, port, addresses=("127.0.0.1", "::1")), None
         loop = asyncio.get_running_loop()
+
         # Resolve the policy for every request, so a host the user allows
         # mid-session works on the next attempt.
-        decision = await loop.run_in_executor(
-            None,
-            lambda: check_host(
+        def decide() -> tuple[Decision, OutboundProxy | None]:
+            route = outbound_proxy(scheme, host, port)
+            decision = check_host(
                 host,
                 port,
                 self._policy_provider(),
                 resolver=self._resolver,
                 extra_hosts=scope.hosts,
-            ),
-        )
-        record_denial(decision, scope.label)
-        return decision
+                via_proxy=route is not None,
+            )
+            return decision, route
 
-    async def _dial(self, decision: Decision) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        dial = self._dialer or asyncio.open_connection
+        decision, route = await loop.run_in_executor(None, decide)
+        record_denial(decision, scope.label)
+        return decision, route
+
+    async def _dial(
+        self, addresses: Iterable[str], port: int, *, tls: bool = False
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Connect to the first of *addresses* that answers.
+
+        Each address gets a short head start, then the next is tried alongside
+        it, alternating IPv6 and IPv4. The client cannot do this itself here,
+        and one dead route must not use up its patience.
+        """
+
+        async def attempt(address: str):
+            if self._dialer is not None:
+                return await self._dialer(address, port)
+            return await asyncio.open_connection(address, port, ssl=True if tls else None)
+
+        waiting = _alternate_families(addresses)
+        running: set[asyncio.Future] = set()
         error: BaseException | None = None
-        for address in decision.addresses:
-            try:
-                return await asyncio.wait_for(dial(address, decision.port), _CONNECT_TIMEOUT)
-            except (OSError, asyncio.TimeoutError) as exc:
-                error = exc
-        raise OSError(str(error) if error else "no address to connect to")
+        winner = None
+        try:
+            while winner is None and (waiting or running):
+                if waiting:
+                    running.add(
+                        asyncio.ensure_future(
+                            asyncio.wait_for(attempt(waiting.pop(0)), _CONNECT_TIMEOUT)
+                        )
+                    )
+                done, running = await asyncio.wait(
+                    running,
+                    timeout=_ATTEMPT_DELAY if waiting else None,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in done:
+                    if task.exception() is not None:
+                        error = task.exception()
+                    elif winner is None:
+                        winner = task.result()
+                    else:
+                        task.result()[1].close()
+        finally:
+            for task in running:
+                task.add_done_callback(_close_unused)
+                task.cancel()
+        if winner is None:
+            raise OSError(str(error) if error else "no address to connect to")
+        return winner
+
+    async def _dial_through(
+        self, route: OutboundProxy, host: str, port: int, *, tunnel: bool
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Connect to the outbound proxy, opening a tunnel through it if asked."""
+        reader, writer = await self._dial((route.host,), route.port, tls=route.tls)
+        if not tunnel:
+            return reader, writer
+        target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        head = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
+        if route.authorization:
+            head += f"Proxy-Authorization: {route.authorization}\r\n"
+        try:
+            writer.write((head + "\r\n").encode("latin-1"))
+            await writer.drain()
+            answer = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), _HEAD_TIMEOUT)
+            status = answer.split(b"\r\n", 1)[0].split(b" ", 2)
+            if len(status) < 2 or not status[1].startswith(b"2"):
+                raise OSError("the outbound proxy refused the connection")
+        except BaseException as exc:
+            writer.close()
+            if isinstance(exc, (EOFError, asyncio.LimitOverrunError, asyncio.TimeoutError)):
+                raise OSError("the outbound proxy did not answer the connection request") from exc
+            raise
+        return reader, writer
 
     async def _handle(
         self, scope: _Scope, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -746,7 +913,7 @@ class EgressProxy:
                 return
             host, port, origin_form = destination
 
-            decision = await self._decide(scope, host, port)
+            decision, route = await self._decide(scope, host, port, "https" if tunnel else "http")
             if not decision.allowed:
                 status = 502 if decision.reason == REASON_UNRESOLVABLE else 403
                 await _respond(
@@ -758,10 +925,16 @@ class EgressProxy:
                 )
                 return
             try:
-                upstream_reader, upstream = await self._dial(decision)
+                if route is None:
+                    upstream_reader, upstream = await self._dial(decision.addresses, port)
+                else:
+                    upstream_reader, upstream = await self._dial_through(
+                        route, host, port, tunnel=tunnel
+                    )
             except OSError:
+                via = " through this machine's outbound proxy" if route is not None else ""
                 await _respond(
-                    writer, 502, "Bad Gateway", f"Could not connect to {decision.host}:{port}."
+                    writer, 502, "Bad Gateway", f"Could not connect to {decision.host}:{port}{via}."
                 )
                 return
 
@@ -769,7 +942,9 @@ class EgressProxy:
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await writer.drain()
             else:
-                upstream.write(_rewrite_head(method, origin_form, version, lines[1:], host, port))
+                upstream.write(
+                    _rewrite_head(method, origin_form, version, lines[1:], host, port, route)
+                )
                 await upstream.drain()
             await _relay(reader, writer, upstream_reader, upstream)
         except (OSError, asyncio.CancelledError):
@@ -790,6 +965,27 @@ def _current_policy() -> IsolationPolicy:
         return resolve_policy()
     except Exception:  # noqa: BLE001 - an unreadable config must not open the allow-list
         return IsolationPolicy()
+
+
+_LOOPBACK_NAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _alternate_families(addresses: Iterable[str]) -> list[str]:
+    """*addresses* with IPv6 and IPv4 alternating, the resolver's first choice first."""
+    remaining = list(addresses)
+    ordered: list[str] = []
+    while remaining:
+        last_v6 = ":" in ordered[-1] if ordered else None
+        pick = next((a for a in remaining if (":" in a) is not last_v6), remaining[0])
+        remaining.remove(pick)
+        ordered.append(pick)
+    return ordered
+
+
+def _close_unused(task: asyncio.Future) -> None:
+    """Close a connection that completed after another one had already won."""
+    if not task.cancelled() and task.exception() is None:
+        task.result()[1].close()
 
 
 def _split_host_port(text: str, default_port: int | None) -> tuple[str, int] | None:
@@ -829,22 +1025,33 @@ def _forward_target(target: str) -> tuple[str, int, str] | None:
 
 
 def _rewrite_head(
-    method: str, origin_form: str, version: str, header_lines: list[str], host: str, port: int
+    method: str,
+    origin_form: str,
+    version: str,
+    header_lines: list[str],
+    host: str,
+    port: int,
+    route: OutboundProxy | None = None,
 ) -> bytes:
-    """Turn a proxy request head into an origin request head."""
-    out = [f"{method} {origin_form} {version}"]
-    has_host = False
+    """Turn a proxy request head into an origin request head.
+
+    The ``Host`` header is always written from the checked destination. A
+    client's own could name another site served by the same address, which a
+    shared CDN would then route to. With *route* the request goes to an
+    outbound proxy, which takes the whole URL on the request line.
+    """
+    authority = (f"[{host}]" if ":" in host else host) + ("" if port == 80 else f":{port}")
+    target = origin_form if route is None else f"http://{authority}{origin_form}"
+    out = [f"{method} {target} {version}", f"Host: {authority}"]
+    if route is not None and route.authorization:
+        out.append(f"Proxy-Authorization: {route.authorization}")
     for line in header_lines:
         if not line:
             continue
         name = line.partition(":")[0].strip().lower()
-        if name in _HOP_HEADERS:
+        if name in _HOP_HEADERS or name == "host":
             continue
-        has_host = has_host or name == "host"
         out.append(line)
-    if not has_host:
-        shown = f"[{host}]" if ":" in host else host
-        out.append(f"Host: {shown}" + ("" if port == 80 else f":{port}"))
     # One request per upstream connection keeps the relay a plain byte pipe.
     out.append("Connection: close")
     return ("\r\n".join(out) + "\r\n\r\n").encode("latin-1")
@@ -939,16 +1146,45 @@ def ensure_started(*, unix_socket: bool = False) -> EgressProxy:
 
 
 def endpoint_for(
-    extra_hosts: Iterable[str] = (), *, label: str = "", unix_socket: bool = False
+    extra_hosts: Iterable[str] = (),
+    *,
+    label: str = "",
+    unix_socket: bool = False,
+    loopback_ports: Iterable[int] = (),
 ) -> Endpoint:
     """The process-wide proxy's listener for one spawn's allowance."""
-    return _instance().endpoint(extra_hosts, label=label, unix_socket=unix_socket)
+    return _instance().endpoint(
+        extra_hosts, label=label, unix_socket=unix_socket, loopback_ports=loopback_ports
+    )
 
 
-def socket_directory() -> str | None:
-    """Directory of the proxy's Unix sockets, when any exist in this process."""
-    proxy = _proxy
-    return proxy.socket_dir if proxy is not None and proxy.running else None
+def socket_root() -> Path:
+    """Where every SuperQode process of this user keeps its sandbox sockets.
+
+    One fixed place, not the shared temp directory: the Linux sandbox hides it
+    whole, so a command sees neither this process's other scopes nor those of
+    any other session, including ones started later. A Unix socket path may
+    not exceed about 100 characters, so an unusually long home directory gets
+    a fixed short one instead.
+    """
+    root = Path.home() / ".superqode" / "run" / "sandbox"
+    if len(os.fsencode(root)) > 60:
+        return Path(f"/tmp/.superqode-{os.getuid()}")
+    return root
+
+
+def prepare_socket_root() -> str | None:
+    """Create :func:`socket_root`, private to the user. None when impossible."""
+    root = socket_root()
+    try:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = root.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            return None  # someone else's, or a link planted in /tmp
+        root.chmod(0o700)
+        return str(root.resolve())
+    except OSError:
+        return None
 
 
 def shutdown() -> None:
@@ -958,8 +1194,14 @@ def shutdown() -> None:
             _proxy.stop()
 
 
-def proxy_environment(port: int) -> dict[str, str]:
-    """Environment variables that send a child's HTTP(S) traffic to the proxy."""
+def proxy_environment(port: int, *, loopback_direct: bool = False) -> dict[str, str]:
+    """Environment variables that send a child's HTTP(S) traffic to the proxy.
+
+    *loopback_direct* exempts loopback, for a spawn whose sandbox lets it
+    connect there (its own private loopback on Linux, or ``allow_local``). The
+    proxy would refuse those requests. Otherwise the refusal it returns is
+    clearer than the operating system's, so nothing is exempt.
+    """
     url = f"http://127.0.0.1:{port}"
     env = {}
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
@@ -967,10 +1209,13 @@ def proxy_environment(port: int) -> dict[str, str]:
         env[name.lower()] = url
     # Node only honours the proxy variables for fetch()/http when asked to.
     env["NODE_USE_ENV_PROXY"] = "1"
+    if loopback_direct:
+        for name in PROXY_ENV_UNSET:
+            env[name] = "localhost,127.0.0.1,::1"
     return env
 
 
-#: Variables removed from a proxied child: an exemption list would send the
+#: The user's exemption list never reaches a proxied child: it would send the
 #: named hosts direct, which the sandbox then refuses with a confusing error.
 PROXY_ENV_UNSET = ("NO_PROXY", "no_proxy")
 
@@ -1016,11 +1261,14 @@ __all__ = [
     "ensure_started",
     "host_matches",
     "normalize_host",
+    "outbound_proxies",
+    "outbound_proxy",
+    "prepare_socket_root",
     "proxy_environment",
     "proxy_status",
     "recent_denials",
     "record_denial",
     "shutdown",
-    "socket_directory",
+    "socket_root",
     "system_resolver",
 ]

@@ -97,7 +97,9 @@ AGENT_PROFILES: tuple[AgentProfile, ...] = (
         state_paths=(".claude", ".claude.json"),
         env=("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"),
         keychain=True,
-        hosts=("api.anthropic.com", "claude.ai", "console.anthropic.com"),
+        # platform.claude.com refreshes the token of every sign-in;
+        # console.anthropic.com is its name in older releases.
+        hosts=("api.anthropic.com", "claude.ai", "platform.claude.com", "console.anthropic.com"),
     ),
     AgentProfile(
         "codex",
@@ -139,7 +141,9 @@ AGENT_PROFILES: tuple[AgentProfile, ...] = (
         state_paths=(".copilot",),
         env=("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"),
         keychain=True,
-        hosts=("api.githubcopilot.com", "api.github.com", "github.com"),
+        # Each plan has its own API host below githubcopilot.com
+        # (api.individual, api.business, api.enterprise).
+        hosts=("githubcopilot.com", "api.github.com", "github.com"),
     ),
     AgentProfile(
         "opencode",

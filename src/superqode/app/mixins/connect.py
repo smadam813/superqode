@@ -1218,10 +1218,18 @@ class ConnectMixin:
         """Drop a Closed-key inject. Safe to call when none is set."""
         self._acp_extra_env = None
         self._acp_extra_env_agent = None
+        self._acp_loopback_ports = ()
         self._pending_vendor_key = None
 
-    def _set_acp_extra_env(self, extra_env: dict[str, str], agent: str) -> None:
-        """Pin child-only extra env to one ACP agent short_name."""
+    def _set_acp_extra_env(
+        self, extra_env: dict[str, str], agent: str, loopback_ports: tuple[int, ...] = ()
+    ) -> None:
+        """Pin child-only extra env to one ACP agent short_name.
+
+        *loopback_ports* opens the sandbox to the local model server the user
+        picked for that agent, and is pinned with it.
+        """
+        self._acp_loopback_ports = tuple(loopback_ports)
         self._acp_extra_env = dict(extra_env)
         self._acp_extra_env_agent = (agent or "").strip().lower() or None
 
@@ -1249,6 +1257,13 @@ class ConnectMixin:
         if extra and owned and owned == current:
             merged.update(dict(extra))
         return merged
+
+    def _acp_session_loopback_ports(self, agent_type: str) -> tuple[int, ...]:
+        """The pinned local model server's port, if it belongs to this agent."""
+        owned = (getattr(self, "_acp_extra_env_agent", None) or "").strip().lower()
+        if owned and owned == (agent_type or "").strip().lower():
+            return tuple(getattr(self, "_acp_loopback_ports", ()) or ())
+        return ()
 
     def _finish_vendor_key_or_teach(self, log: ConversationLog, agent: dict) -> None:
         """Teach after ACP attach; record Closed milestones only on success."""
@@ -1417,6 +1432,7 @@ class ConnectMixin:
         before starting SuperQode's own loop. The agent runs the loop here; the
         model picker only decided which credentials it is given.
         """
+        from superqode.providers.dynamic import resolve_base_url
         from superqode.providers.harness_catalog import get_entry
         from superqode.providers.registry import ProviderCategory
 
@@ -1467,6 +1483,7 @@ class ConnectMixin:
             provider=provider,
             model=model,
             auth_mode="local" if is_local else "byok",
+            base_url=(resolve_base_url(provider_def) or "") if is_local else "",
         )
         return True
 
@@ -1607,6 +1624,7 @@ class ConnectMixin:
             provider="",
             model="",
             auth_mode="byok",
+            base_url=extra_env.get(base_url_env, ""),
         )
         return True
 
@@ -1620,6 +1638,7 @@ class ConnectMixin:
         provider: str,
         model: str,
         auth_mode: str,
+        base_url: str = "",
     ) -> None:
         """Attach the agent, pin its child env, then record and end the session."""
         session = getattr(self, "_key_harness_session", None)
@@ -1645,8 +1664,11 @@ class ConnectMixin:
             "harness": agent,
             "note": note,
         }
-        if extra_env:
-            self._set_acp_extra_env(extra_env, agent)
+        from superqode.sandbox.published_port import loopback_port
+
+        port = loopback_port(base_url)
+        if extra_env or port:
+            self._set_acp_extra_env(extra_env, agent, (port,) if port else ())
         self._save_connection_config(
             category=return_menu,
             auth_mode=auth_mode,
@@ -5296,6 +5318,7 @@ class ConnectMixin:
                 "_opencode_session_id",
                 "_acp_extra_env",
                 "_acp_extra_env_agent",
+                "_acp_loopback_ports",
                 "_pending_vendor_key",
                 "_pending_acp_fresh_target",
             )

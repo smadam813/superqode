@@ -8,7 +8,7 @@ place. A repository test fails when a new spawn site bypasses it.
 Network: a confined spawn in a networked mode can reach only the egress
 allow-list proxy (:mod:`superqode.sandbox.egress_proxy`). The proxy is started
 on the first such spawn, and the wrapped argv itself sets ``HTTP_PROXY``,
-``HTTPS_PROXY`` and ``ALL_PROXY`` (upper and lower case) and clears
+``HTTPS_PROXY`` and ``ALL_PROXY`` (upper and lower case) and replaces
 ``NO_PROXY`` for the child, so callers of :func:`wrap_command` and
 :func:`sandboxed_argv`, which build their own environment, get it too.
 
@@ -28,6 +28,10 @@ Trusted-caller keywords, common to all helpers:
                     agent's vendor hosts). Never model-supplied.
 ``network_label``   name recorded with this spawn's refused destinations
                     (the agent id). Empty for ordinary commands.
+``loopback_ports``  ports on this machine's loopback the spawn may reach (a
+                    local model server the user picked). Never model-supplied.
+``publish``         a :class:`~superqode.sandbox.published_port.PublishedPort`:
+                    one server inside the spawn the host must reach.
 ``extra_writable``  extra writable directories (a peer agent's state dir).
 ``allow_read``      paths exempt from the credential deny-list (that agent's
                     own login file).
@@ -47,6 +51,7 @@ from typing import Any, Mapping, Sequence
 
 from .local_sandbox import SandboxPlan, build_sandboxed_argv
 from .policy import SandboxUnavailable
+from .published_port import PublishedPort
 
 _SHELL = "/bin/sh"
 
@@ -67,6 +72,8 @@ def plan_spawn(
     workspace: Path | str | None = None,
     allowed_hosts: Sequence[str] = (),
     network_label: str = "",
+    loopback_ports: Sequence[int] = (),
+    publish: PublishedPort | None = None,
 ) -> SandboxPlan:
     """Plan a spawn of *argv* in *cwd* under the isolation policy."""
     return build_sandboxed_argv(
@@ -79,6 +86,8 @@ def plan_spawn(
         workspace=Path(workspace) if workspace is not None else None,
         allowed_hosts=tuple(allowed_hosts),
         network_label=network_label,
+        loopback_ports=tuple(loopback_ports),
+        publish=publish,
     )
 
 
@@ -131,6 +140,8 @@ def _split(options: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dic
             "workspace",
             "allowed_hosts",
             "network_label",
+            "loopback_ports",
+            "publish",
         )
         if key in options
     }

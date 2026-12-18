@@ -90,8 +90,8 @@ def _without_port(entry: str) -> str:
 def _host_allowed(host: str, allowlist: set[str], port: int | None = None) -> bool:
     """Same matching as the egress proxy (``host_matches``).
 
-    A command line rarely states a port, so without one a port-restricted
-    entry still counts as naming a trusted host. The proxy applies the port.
+    Without a known *port* a port-restricted entry still counts as naming a
+    trusted host.
     """
     name = _without_port(host.lower())
     if port is not None:
@@ -99,41 +99,49 @@ def _host_allowed(host: str, allowlist: set[str], port: int | None = None) -> bo
     return host_matches(name, 443, [_without_port(entry) for entry in allowlist])
 
 
-def extract_hosts(command: str) -> list[str]:
-    """Pull destination hosts out of a network command (URLs, scp/git targets)."""
-    hosts: list[str] = []
+_SCHEME_PORTS = {"http": 80, "https": 443}
+
+
+def _destinations(command: str) -> list[tuple[str, int | None]]:
+    """``(host, port)`` for each destination; the port is None when unstated."""
+    hosts: list[tuple[str, int | None]] = []
     for match in _URL_RE.finditer(command):
         netloc = match.group(1)
         if "@" in netloc:  # strip creds: user:pass@host
             netloc = netloc.split("@", 1)[1]
-        hosts.append(netloc.split(":")[0])
+        host, _, rest = netloc.partition(":")
+        digits = re.match(r"\d+", rest)
+        scheme = match.group(0).partition("://")[0].lower()
+        hosts.append((host, int(digits.group()) if digits else _SCHEME_PORTS.get(scheme)))
     for match in _SCP_RE.finditer(command):
-        hosts.append(match.group(1))
+        hosts.append((match.group(1), None))
 
     if not hosts:
         # No explicit URL: infer the implicit registry for package managers.
         for token in command.split():
             base = token.split("/")[-1]
             if base in _IMPLICIT_REGISTRY:
-                hosts.append(_IMPLICIT_REGISTRY[base])
+                hosts.append((_IMPLICIT_REGISTRY[base], 443))
                 break
     # De-dupe, preserve order.
-    seen: set[str] = set()
-    ordered = []
-    for h in hosts:
-        if h and h not in seen:
-            seen.add(h)
-            ordered.append(h)
-    return ordered
+    return [item for item in dict.fromkeys(hosts) if item[0]]
+
+
+def extract_hosts(command: str) -> list[str]:
+    """Pull destination hosts out of a network command (URLs, scp/git targets)."""
+    return list(dict.fromkeys(host for host, _ in _destinations(command)))
 
 
 def check_network(command: str, allowlist: set[str] | None = None) -> NetworkVerdict:
     """Classify a network command's destinations against the allowlist."""
     allowlist = allowlist if allowlist is not None else load_allowlist()
-    hosts = extract_hosts(command)
+    destinations = _destinations(command)
+    hosts = list(dict.fromkeys(host for host, _ in destinations))
     if not hosts:
         return NetworkVerdict(status="unknown", hosts=[])
-    blocked = [h for h in hosts if not _host_allowed(h, allowlist)]
+    blocked = list(
+        dict.fromkeys(h for h, port in destinations if not _host_allowed(h, allowlist, port))
+    )
     if blocked:
         return NetworkVerdict(status="untrusted", hosts=hosts, blocked=blocked)
     return NetworkVerdict(status="trusted", hosts=hosts)

@@ -57,6 +57,16 @@ def test_subdomain_matching():
     assert check_network("curl https://cdn.github.com/x").status == "trusted"
 
 
+def test_a_port_restricted_entry_trusts_that_port_only():
+    allow = {"build.example.com:8443"}
+    trusted = "curl https://build.example.com:8443/x"
+    assert check_network(trusted, allow).status == "trusted"
+    for url in ("https://build.example.com:9999/", "https://build.example.com/"):
+        assert check_network(f"curl -d @f {url}", allow).status == "untrusted"
+    # One listed port does not vouch for another on the same command line.
+    assert check_network(f"{trusted} https://build.example.com:9999/", allow).status == "untrusted"
+
+
 def test_env_extends_allowlist(monkeypatch):
     monkeypatch.setenv("SUPERQODE_NET_ALLOW", "internal.corp,mirror.local")
     allow = load_allowlist()

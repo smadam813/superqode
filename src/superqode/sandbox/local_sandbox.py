@@ -28,6 +28,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from .published_port import PublishedPort
 from .policy import (
     protected_write_paths,
     workspace_git_guard,
@@ -170,6 +171,7 @@ def _seatbelt_profile(
     agent_socket: Path | None = None,
     proxy_port: int | None = None,
     allow_local: bool = False,
+    loopback_ports: tuple[int, ...] = (),
 ) -> str:
     """Build a Seatbelt (SBPL) profile: read all, write only to allowed roots.
 
@@ -177,7 +179,8 @@ def _seatbelt_profile(
     again: binding and accepting on local ports (so a development server can
     start), and outbound TCP to that one loopback port, the egress proxy.
     *allow_local* (the user's ``sandbox.network.allow_local``) widens outbound
-    to every loopback port. Unix-domain sockets stay denied, which includes
+    to every loopback port, and *loopback_ports* (a trusted caller's) to just
+    those. Unix-domain sockets stay denied, which includes
     mDNSResponder: the child cannot resolve names itself, the proxy does, and
     DNS cannot carry data out.
 
@@ -207,12 +210,12 @@ def _seatbelt_profile(
     ]
     if proxy_port:
         # Later rules win: deny everything, then re-allow what is listed above.
-        target = "*" if allow_local else str(int(proxy_port))
+        targets = ["*"] if allow_local else [int(proxy_port), *map(int, loopback_ports)]
         lines += [
             "(deny network*)",
             '(allow network-bind (local ip "localhost:*"))',
             '(allow network-inbound (local ip "localhost:*"))',
-            f'(allow network-outbound (remote ip "localhost:{target}"))',
+            *(f'(allow network-outbound (remote ip "localhost:{target}"))' for target in targets),
         ]
     elif not allow_network:
         lines.append("(deny network*)")
@@ -262,6 +265,92 @@ def _agent_socket() -> Path | None:
         return Path(raw).resolve()
     except OSError:
         return Path(raw)
+
+
+def _shared_agent_socket() -> Path | None:
+    """The SSH agent socket when the user chose to share it with commands."""
+    raw = os.environ.get("SSH_AUTH_SOCK")
+    if not raw or _agent_socket() is not None:
+        return None
+    path = Path(raw)
+    try:
+        return path if path.is_socket() and path.resolve() == path else None
+    except OSError:
+        return None
+
+
+def _unix_address(value: str | None) -> str:
+    """The path in ``unix:///run/docker.sock`` or ``unix:path=/run/bus,guid=...``."""
+    for address in (value or "").split(";"):
+        kind, _, rest = address.strip().partition(":")
+        if kind != "unix":
+            continue
+        for item in rest.split(","):
+            path = item.removeprefix("path=").removeprefix("//")
+            if path.startswith("/"):
+                return path
+    return ""
+
+
+def _present(paths, allow_read, wanted) -> list[Path]:
+    """Resolved *paths* of the *wanted* kind, minus those exempted by name."""
+    exempt = {str(path) for path in allow_read}
+    found = []
+    for raw in paths:
+        try:
+            path = Path(raw).resolve()
+            if wanted(path) and str(raw) not in exempt and str(path) not in exempt:
+                found.append(path)
+        except OSError:
+            continue
+    return list(dict.fromkeys(found))
+
+
+# Linux: services on this machine that act for whoever can open their socket,
+# outside any sandbox. A container daemon runs a container with the host's
+# disk, `systemd-run --user` over the session bus starts an unconfined
+# process, and a tmux server runs commands in its panes. A network namespace
+# does not block Unix sockets, so these are hidden, as macOS denies them.
+def _host_service_directories(workspace: Path, writable, allow_read=()) -> list[Path]:
+    uid, home = os.getuid(), Path.home()
+    candidates = [
+        f"/run/user/{uid}",
+        os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}",
+        f"/tmp/tmux-{uid}",
+        "/run/screen",
+        "/run/podman",
+        "/run/containerd",
+        "/run/libvirt",
+        home / ".docker" / "run",
+        home / ".docker" / "desktop",
+    ]
+    if os.environ.get("TMUX_TMPDIR"):
+        candidates.append(Path(os.environ["TMUX_TMPDIR"]) / f"tmux-{uid}")
+    # Never hide the project, or a directory commands may write to.
+    keep = [workspace.resolve(), *map(Path, writable)]
+    return [
+        path
+        for path in _present(candidates, allow_read, Path.is_dir)
+        if not any(root == path or root.is_relative_to(path) for root in keep)
+    ]
+
+
+def _host_service_sockets(allow_read=()) -> list[Path]:
+    home = Path.home()
+    candidates = [
+        "/run/docker.sock",
+        "/run/crio/crio.sock",
+        "/run/snapd.socket",
+        "/run/dbus/system_bus_socket",
+        "/run/systemd/private",
+        home / ".rd" / "docker.sock",
+        *sorted(home.glob(".colima/*/docker.sock")),
+        *(
+            _unix_address(os.environ.get(name))
+            for name in ("DOCKER_HOST", "CONTAINER_HOST", "DBUS_SESSION_BUS_ADDRESS")
+        ),
+    ]
+    return _present([path for path in candidates if path], allow_read, Path.is_socket)
 
 
 def _worker_runtime_roots(controller):
@@ -324,6 +413,8 @@ def build_sandboxed_argv(
     workspace: Path | None = None,
     allowed_hosts: tuple = (),
     network_label: str = "",
+    loopback_ports: tuple = (),
+    publish: PublishedPort | None = None,
 ) -> SandboxPlan:
     """Plan a sandboxed spawn of *shell_argv*.
 
@@ -353,9 +444,16 @@ def build_sandboxed_argv(
     *network_label* names the spawn in the record of refused destinations.
     Both are for trusted callers.
 
+    *loopback_ports* are ports on this machine's loopback the spawn may reach,
+    when it has network at all: a local model server the user picked, or a
+    bridge SuperQode runs for it. *publish* makes one server inside the spawn
+    reachable on the host's loopback (Linux; elsewhere it already is). Both
+    are for trusted callers.
+
     When proxied, the returned argv also sets ``HTTP_PROXY``, ``HTTPS_PROXY``
-    and ``ALL_PROXY`` (both cases) and clears ``NO_PROXY`` for the child, so
-    this holds for every caller whatever environment it passes. If the proxy
+    and ``ALL_PROXY`` (both cases) for the child, and replaces its
+    ``NO_PROXY``: loopback where the child may connect to it, else nothing.
+    This holds for every caller whatever environment it passes. If the proxy
     cannot start, the spawn runs with no network (``plan.reason`` says so).
     """
     root = Path(workspace) if workspace is not None else Path(cwd)
@@ -407,7 +505,10 @@ def build_sandboxed_argv(
     proxy, reason = None, ""
     if allow_network:
         proxy, reason = _egress_endpoint(
-            allowed_hosts, label=network_label, unix_socket=backend == "bwrap"
+            allowed_hosts,
+            label=network_label,
+            unix_socket=backend == "bwrap",
+            loopback_ports=loopback_ports,
         )
     network = "proxy" if proxy is not None else "offline"
 
@@ -424,10 +525,12 @@ def build_sandboxed_argv(
             agent_socket=agent_socket,
             proxy_port=proxy.port if proxy is not None else None,
             allow_local=policy.allow_local,
+            loopback_ports=tuple(loopback_ports),
         )
         argv = ["sandbox-exec", "-p", profile]
         if proxy is not None:
-            argv += _env_prefix(proxy.port, shell_argv)
+            direct = policy.allow_local or bool(loopback_ports)
+            argv += _env_prefix(proxy.port, shell_argv, loopback_direct=direct)
         else:
             argv += shell_argv
         return SandboxPlan(
@@ -519,23 +622,35 @@ def build_sandboxed_argv(
     # loopback port inside the namespace by the forwarder that wraps the
     # command.
     argv += ["--unshare-net"]
-    from .egress_proxy import socket_directory
+    from .egress_proxy import prepare_socket_root, proxy_environment
 
-    sockets = socket_directory()
-    if sockets:
-        # Every scope's socket lives here, under the shared temp directory.
-        # Hide them all, then show this spawn the one it is entitled to.
+    for directory in _host_service_directories(root, writable, allow_read):
+        argv += ["--tmpfs", str(directory)]
+    for path in _host_service_sockets(allow_read):
+        argv += ["--ro-bind", "/dev/null", str(path)]
+    shared_agent = _shared_agent_socket()
+    if shared_agent is not None:
+        argv += ["--ro-bind", str(shared_agent), str(shared_agent)]
+    # Every scope's socket lives here, of this and any other SuperQode process.
+    # Hide them all, always, then show this spawn the one it is entitled to: a
+    # network namespace does not stop a process from opening a Unix socket.
+    sockets = prepare_socket_root()
+    if sockets is not None:
         argv += ["--tmpfs", sockets]
-    inner = list(shell_argv)
+    inner, extras = list(shell_argv), []
     if proxy is not None:
-        from .egress_proxy import PROXY_ENV_UNSET, proxy_environment
-
         argv += ["--ro-bind", proxy.unix_path, proxy.unix_path]
-        for name, value in proxy_environment(proxy.port).items():
+        # The loopback in here is the command's own, so it goes there directly.
+        for name, value in proxy_environment(proxy.port, loopback_direct=True).items():
             argv += ["--setenv", name, value]
-        for name in PROXY_ENV_UNSET:
-            argv += ["--unsetenv", name]
-        inner = [*_forwarder_argv(proxy.unix_path, proxy.port), *shell_argv]
+        extras += [f"loopback:{int(port)}" for port in loopback_ports]
+    if publish is not None:
+        path = publish.open()
+        argv += ["--bind", os.path.dirname(path), os.path.dirname(path)]
+        extras.append(f"publish:{publish.port}={path}")
+    if proxy is not None or publish is not None:
+        socket_path, port = (proxy.unix_path, proxy.port) if proxy is not None else ("", 0)
+        inner = [*_forwarder_argv(socket_path, port, extras), *shell_argv]
     argv += ["--die-with-parent", "--chdir", str(cwd), *inner]
     return SandboxPlan(
         argv=argv,
@@ -547,12 +662,14 @@ def build_sandboxed_argv(
     )
 
 
-def _egress_endpoint(extra_hosts=(), *, label: str = "", unix_socket: bool):
+def _egress_endpoint(extra_hosts=(), *, label: str = "", unix_socket: bool, loopback_ports=()):
     """``(endpoint, "")`` or ``(None, reason)``. Never raises: failure means offline."""
     try:
         from . import egress_proxy
 
-        endpoint = egress_proxy.endpoint_for(extra_hosts, label=label, unix_socket=unix_socket)
+        endpoint = egress_proxy.endpoint_for(
+            extra_hosts, label=label, unix_socket=unix_socket, loopback_ports=loopback_ports
+        )
         if not endpoint.port or (unix_socket and not endpoint.unix_path):
             raise OSError("the proxy did not report a listening address")
         return endpoint, ""
@@ -563,14 +680,15 @@ def _egress_endpoint(extra_hosts=(), *, label: str = "", unix_socket: bool):
         return None, f"egress proxy unavailable, network disabled: {exc}"
 
 
-def _env_prefix(port: int, shell_argv: list[str]) -> list[str]:
+def _env_prefix(port: int, shell_argv: list[str], *, loopback_direct: bool = False) -> list[str]:
     """``env`` argv that points the child at the proxy, followed by the command."""
     from .egress_proxy import PROXY_ENV_UNSET, proxy_environment
 
     prefix = ["/usr/bin/env"]
     for name in PROXY_ENV_UNSET:
         prefix += ["-u", name]
-    prefix += [f"{name}={value}" for name, value in proxy_environment(port).items()]
+    environment = proxy_environment(port, loopback_direct=loopback_direct)
+    prefix += [f"{name}={value}" for name, value in environment.items()]
     if shell_argv and "=" in shell_argv[0]:
         # env would read a program path containing "=" as another assignment.
         return [*prefix, "/bin/sh", "-c", 'exec "$@"', "sh", *shell_argv]
@@ -580,7 +698,7 @@ def _env_prefix(port: int, shell_argv: list[str]) -> list[str]:
 _forwarder_source_cache: str | None = None
 
 
-def _forwarder_argv(socket_path: str, port: int) -> list[str]:
+def _forwarder_argv(socket_path: str, port: int, extras=()) -> list[str]:
     """Argv prefix that runs the in-namespace forwarder, then the command.
 
     The forwarder's source travels on the command line, so it does not have to
@@ -599,6 +717,7 @@ def _forwarder_argv(socket_path: str, port: int) -> list[str]:
         _forwarder_source_cache,
         str(socket_path),
         str(port),
+        *extras,
         "--",
     ]
 

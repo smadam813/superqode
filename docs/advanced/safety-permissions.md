@@ -187,14 +187,18 @@ The same allow-list applies in three places:
 
 Connections to this machine:
 
-- **macOS.** A sandboxed command can listen on a local port, so a development server can start. It cannot connect to a local port, including one it opened itself, because Seatbelt cannot tell the command's own server from yours. Set `sandbox.network.allow_local: true` in `~/.superqode.yaml` to allow connections to every local port. That also exposes local services that need no login, such as a database or a model server. A server the command binds to `0.0.0.0` is reachable from other machines, as it would be without the sandbox.
+- **macOS.** A sandboxed command can listen on a local port, so a development server can start. It cannot connect to a local port, including one it opened itself, because Seatbelt cannot tell the command's own server from yours. Set `sandbox.network.allow_local: true` in `~/.superqode.yaml` to allow connections to every local port. That also exposes local services that need no login, such as a database or a model server, and the proxy ports of peer agents running at the time, which allow their vendors' hosts. A server the command binds to `0.0.0.0` is reachable from other machines, as it would be without the sandbox.
 - **Linux.** Each command has a private network namespace with its own loopback. A command can use servers it starts itself. It cannot reach servers on the host, and `allow_local` does not change that. A server it starts is not reachable from outside the sandbox.
+- **A local model you pick for a peer agent** (both systems). SuperQode opens that one port to that agent. This covers the `:connect` rows that let you choose a local model and the desktop app's local harnesses. A local endpoint that only the agent's own configuration names is not opened.
+- **Live app verification** (both systems). The app that `verify.yaml` starts is reachable on its loopback port from the host's checks and from the suite commands. A port that another program already uses is not opened to them. If `verify.yaml` has no `start_command`, suite commands cannot reach a server you started yourself, except on macOS with `allow_local: true`.
 
 Limits:
 
 - Only HTTP and HTTPS pass. Git over SSH, raw TCP and UDP sockets and the command's own DNS lookups are blocked. Use `https://` remotes.
-- A tool must honor `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, which SuperQode sets for the command (`NO_PROXY` is cleared). `curl`, `git`, `pip`, `uv`, `npm`, `cargo` and `go` do. A tool that ignores them cannot connect.
+- A tool must honor `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, which SuperQode sets for the command. Your own `NO_PROXY` is not passed on. `curl`, `git`, `pip`, `uv`, `npm`, `cargo` and `go` do. A tool that ignores them cannot connect.
+- If SuperQode itself runs behind an HTTP proxy (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` or the macOS system setting), allowed requests go on to that proxy, and `NO_PROXY` hosts are reached directly. The allow-list is checked first. SOCKS proxies are not supported.
 - Unix-domain sockets are blocked on macOS, which includes the Docker socket.
+- On Linux, Unix-domain sockets are not blocked as a class. SuperQode hides the ones known to act outside the sandbox: Docker, Podman, containerd, CRI-O, libvirt and Colima, the session and system D-Bus, the systemd manager, snapd, tmux and screen, everything in `/run/user/<uid>`, and any socket named by `DOCKER_HOST`, `CONTAINER_HOST` or `DBUS_SESSION_BUS_ADDRESS`. Another service that listens on a socket your user can open stays reachable. An agent that keeps its login in the desktop keyring needs `sandbox.acp.<id>.allow_read` with the exact path `/run/user/<uid>`, which also gives it the session bus.
 - The proxy sees host names and ports, not HTTPS content. Allowing a host allows uploads to it. The default list includes hosts that accept uploads, such as `github.com` and `huggingface.co`, so the allow-list narrows where data can go and does not prevent every leak.
 - `web_fetch` through a cloud extraction provider sends the URL to that provider and is not checked against the allow-list.
 
@@ -404,11 +408,11 @@ Hosts added for each agent, each with its subdomains:
 
 | Agent id | Hosts |
 | --- | --- |
-| `claude` | `api.anthropic.com`, `claude.ai`, `console.anthropic.com` |
+| `claude` | `api.anthropic.com`, `claude.ai`, `platform.claude.com`, `console.anthropic.com` |
 | `codex` | `api.openai.com`, `chatgpt.com`, `auth.openai.com` |
 | `gemini` | `generativelanguage.googleapis.com`, `cloudcode-pa.googleapis.com`, `oauth2.googleapis.com`, `accounts.google.com` |
 | `grok` | `api.x.ai` |
-| `copilot` | `api.githubcopilot.com`, `api.github.com`, `github.com` |
+| `copilot` | `githubcopilot.com`, `api.github.com`, `github.com` |
 | `opencode`, `qwen`, `cursor`, `droid`, `pydantic-coder` | none built in. Add the hosts your provider uses under `sandbox.acp.<id>.hosts` |
 
 These lists cover the model API and sign-in. An agent that also contacts a
@@ -514,7 +518,7 @@ sandboxed work replace programs you run later.
 | `Could not resolve host` from a tool | The tool ignored the proxy variables and tried to connect directly. Sandboxed commands cannot do DNS lookups | Pass the tool its proxy option with the value of `$HTTPS_PROXY`, or run the step yourself |
 | A request to `localhost`, `127.0.0.1`, a `10.x` or `192.168.x` address or `169.254.169.254` is refused | Loopback, private and metadata addresses are never reachable through the proxy and cannot be allow-listed | On macOS set `sandbox.network.allow_local: true` for local ports. Otherwise run the step yourself |
 | A test suite that starts a local server cannot connect to it on macOS | Sandboxed commands may listen on local ports, not connect to them | Set `sandbox.network.allow_local: true` in `~/.superqode.yaml` |
-| `docker` cannot reach its daemon on macOS | Unix-domain sockets are blocked | Run the step yourself |
+| `docker` or `podman` cannot reach its daemon | Its socket is blocked: the daemon would run containers outside the sandbox | Run the step yourself |
 | A peer agent starts and then cannot reach its provider | The agent uses a host outside its built-in list, or ignores `HTTPS_PROXY` | Check `superqode sandbox doctor` for the blocked host and add it under `sandbox.acp.<id>.hosts` |
 | A fetch or download tool refuses a URL | The host is not allow-listed, or it resolves to a private address | Allow the host as above. Private addresses stay refused |
 | A background process disappears on Linux | Background jobs end with the command that started them | Use the shell tool's background mode or a persistent shell session |

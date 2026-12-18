@@ -14,7 +14,7 @@ import json
 import os
 import signal
 from pathlib import Path
-from typing import Any, Callable, Awaitable, Optional, Dict, List, Protocol
+from typing import Any, Callable, Awaitable, Optional, Dict, List, Protocol, Tuple
 from dataclasses import dataclass, field
 from time import monotonic
 
@@ -217,6 +217,9 @@ class ACPClient(ACPv2ClientMixin):
     # (Prime Agent's ``RLM_MAX_DEPTH``). Never applied to SuperQode's own env.
     extra_env: Optional[Dict[str, str]] = None
     additional_directories: List[str] = field(default_factory=list)
+    # Ports on this machine's loopback the agent may reach: the local model
+    # server the user picked for it. Set by SuperQode, never from agent data.
+    loopback_ports: Tuple[int, ...] = field(default=(), kw_only=True)
 
     # Callbacks for handling agent events
     on_message: Optional[Callable[[str], Awaitable[None]]] = None
@@ -442,6 +445,7 @@ class ACPClient(ACPv2ClientMixin):
                 allow_network=True,
                 allowed_hosts=allowance.hosts,
                 network_label=allowance.agent_id if allowance.trusted else "",
+                loopback_ports=self._sandbox_loopback_ports(),
                 limit=10 * 1024 * 1024,  # 10MB buffer
                 start_new_session=self.own_process_group,
             )
@@ -512,6 +516,10 @@ class ACPClient(ACPv2ClientMixin):
             cwd=self.project_root,
             trusted_agent_id=trusted,
         )
+
+    def _sandbox_loopback_ports(self) -> Tuple[int, ...]:
+        """Loopback ports this launch may reach; a subclass adds its own bridge."""
+        return tuple(self.loopback_ports)
 
     def _sandbox_startup_hint(self) -> str:
         """Say what the sandbox withheld, so a failed sign-in is explainable."""

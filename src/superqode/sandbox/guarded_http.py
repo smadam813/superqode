@@ -13,8 +13,9 @@ the same decision as the egress proxy themselves:
   applies whenever the policy is confined (``workspace-write``, ``read-only``).
 
 If the user's environment configures an outbound HTTP proxy, requests still
-go through it (the host and its resolved addresses are checked first, but the
-proxy does its own resolution).
+go through it. The host is checked first, and so are its addresses when it
+resolves here; the proxy does its own resolution, and on some networks is the
+only one that can.
 """
 
 from __future__ import annotations
@@ -25,12 +26,18 @@ import socket
 import ssl
 import urllib.error
 import urllib.request
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .egress_proxy import Decision, check_host, record_denial
-from .policy import resolve_policy
+from .egress_proxy import (
+    REASON_UNRESOLVABLE,
+    Decision,
+    check_host,
+    outbound_proxies,
+    outbound_proxy,
+    record_denial,
+)
+from .policy import IsolationPolicy, resolve_policy
 
 # Test seams. Module attributes only: nothing in configuration reaches them.
 _resolver = None  # (host, port) -> iterable of address strings
@@ -48,10 +55,19 @@ class EgressDenied(urllib.error.URLError):
         return self.decision.message
 
 
-def check_url_host(host: str, port: int, cwd: Path | str | None = None) -> Decision:
+def check_url_host(
+    host: str, port: int, policy: IsolationPolicy | None = None, *, via_proxy: bool = False
+) -> Decision:
     """The egress decision for an in-process request to ``host:port``."""
-    policy = resolve_policy(cwd)
-    return check_host(host, port, policy, resolver=_resolver, enforce_allow_list=policy.confined)
+    policy = policy or resolve_policy()
+    return check_host(
+        host,
+        port,
+        policy,
+        resolver=_resolver,
+        enforce_allow_list=policy.confined,
+        via_proxy=via_proxy,
+    )
 
 
 def _dial(addresses: tuple[str, ...], port: int, timeout: Any) -> socket.socket:
@@ -89,12 +105,13 @@ class _Guard(urllib.request.BaseHandler):
 
     handler_order = 10  # before proxy handling rewrites the request's host
 
-    def __init__(self, cwd: Path | str | None) -> None:
-        self._cwd = cwd
+    def __init__(self, policy: IsolationPolicy) -> None:
+        self._policy = policy
 
     def _check(self, request: urllib.request.Request) -> urllib.request.Request:
         host, port = _host_port(request)
-        decision = check_url_host(host, port, self._cwd)
+        proxied = outbound_proxy(request.type, host, port) is not None
+        decision = check_url_host(host, port, self._policy, via_proxy=proxied)
         if not decision.allowed:
             record_denial(decision)
             raise EgressDenied(decision)
@@ -117,12 +134,15 @@ def _host_port(request: urllib.request.Request) -> tuple[str, int]:
 
 
 def _pinned(request: urllib.request.Request) -> tuple[str, ...]:
-    """Checked addresses, unless an outbound proxy now stands in for the host."""
-    if getattr(request, "_tunnel_host", None):
+    """Checked addresses, or () when an outbound proxy now stands in for the host."""
+    if request.has_proxy() or getattr(request, "_tunnel_host", None):
         return ()
-    if getattr(request, "_sq_target", None) != request.host:
-        return ()
-    return getattr(request, "_sq_pinned", ())
+    pinned = getattr(request, "_sq_pinned", ())
+    if not pinned or getattr(request, "_sq_target", None) != request.host:
+        # A direct connection only ever goes to an address that was checked.
+        host, port = _host_port(request)
+        raise EgressDenied(Decision(False, host, port, REASON_UNRESOLVABLE))
+    return pinned
 
 
 class _HTTPHandler(urllib.request.HTTPHandler):
@@ -150,13 +170,18 @@ def guarded_urlopen(
     *,
     timeout: float | None = None,
     context: ssl.SSLContext | None = None,
-    cwd: Path | str | None = None,
+    policy: IsolationPolicy | None = None,
 ) -> Any:
     """Like ``urllib.request.urlopen``, but only for destinations the policy allows.
 
     Raises :class:`EgressDenied` (a ``URLError``) for a refused destination,
     whether it is the URL asked for or one a redirect leads to. Only
     ``http`` and ``https`` are served.
+
+    *policy* is the caller's, resolved for its working directory. Resolve it
+    before handing the call to a worker thread: the governance bundle that can
+    tighten it lives in a context variable, which ``run_in_executor`` does not
+    carry over.
     """
     if isinstance(request, str):
         request = urllib.request.Request(request)
@@ -164,8 +189,8 @@ def guarded_urlopen(
         raise urllib.error.URLError("Only http:// and https:// URLs are supported")
     opener = urllib.request.OpenerDirector()
     for handler in (
-        _Guard(cwd),
-        urllib.request.ProxyHandler(),
+        _Guard(policy or resolve_policy()),
+        urllib.request.ProxyHandler(outbound_proxies()),
         urllib.request.UnknownHandler(),
         _HTTPHandler(),
         _HTTPSHandler(context=context or ssl.create_default_context()),
