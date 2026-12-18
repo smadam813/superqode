@@ -15,6 +15,8 @@ import uuid
 import threading
 
 from superqode.acp.client import ACPClient
+from superqode.sandbox.spawn import sandboxed_exec
+from superqode.tools.env_policy import is_secret_name
 from .redaction import redact
 
 
@@ -247,6 +249,15 @@ class DesktopTerminals:
             str(params.get("command") or ""),
             [str(arg) for arg in params.get("args", [])],
         )
+        # The child gets the secret-filtered environment plus the agent's plain
+        # variables. Credential-named ones are dropped before the user is asked,
+        # so the approval shows exactly what the command will receive.
+        env_entries = [
+            {"name": str(entry["name"]), "value": str(entry.get("value", ""))}
+            for entry in params.get("env") or []
+            if isinstance(entry, dict) and entry.get("name")
+        ]
+        passed = [entry for entry in env_entries if not is_secret_name(entry["name"])]
         choice = await self.permission(
             [
                 {"kind": "allow_once", "optionId": "allow"},
@@ -257,20 +268,19 @@ class DesktopTerminals:
                 "command": shlex.join([command, *args]),
                 "args": args,
                 "cwd": str(cwd),
-                "env": params.get("env", []),
+                "env": passed,
             },
         )
         if choice != "allow":
             raise PermissionError("Terminal command denied in the native app")
         cwd = scoped_path(self.root, str(cwd))
-        env = dict(os.environ)
-        for entry in params.get("env", []):
-            env[str(entry["name"])] = str(entry["value"])
-        process = await asyncio.create_subprocess_exec(
-            command,
-            *args,
-            cwd=cwd,
-            env=env,
+        # Approval is not isolation: the command still runs under the OS sandbox.
+        # SandboxUnavailable propagates to the agent as the request's error.
+        process = await sandboxed_exec(
+            [command, *args],
+            cwd,
+            workspace=self.root,
+            extra_env={entry["name"]: entry["value"] for entry in passed},
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )

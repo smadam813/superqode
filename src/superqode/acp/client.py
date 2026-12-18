@@ -43,6 +43,13 @@ from superqode.acp.types import (
 )
 
 from superqode.herdr import child_env
+from superqode.sandbox.policy import (
+    MODE_WORKSPACE_WRITE,
+    SandboxUnavailable,
+    confine_read,
+    confine_write,
+    resolve_policy,
+)
 from superqode.acp.client_v2 import ACPv2ClientMixin, V1FallbackRequired
 from superqode.acp.protocol import ProtocolError, capability, redact_protocol, validate_envelope
 
@@ -197,6 +204,10 @@ class ACPClient(ACPv2ClientMixin):
     # ``stripped_api_keys`` for the caller to show the user.
     subscription_vendor: Optional[str] = None
     stripped_api_keys: List[str] = field(default_factory=list)
+    # Names (never values) of secret-looking variables the sandbox kept out of
+    # the agent's environment, and the id its allowances were resolved under.
+    sandbox_dropped_env: List[str] = field(default_factory=list)
+    sandbox_agent_id: str = ""
     # Per-connection overrides for agents whose settings are environment-only
     # (Prime Agent's ``RLM_MAX_DEPTH``). Never applied to SuperQode's own env.
     extra_env: Optional[Dict[str, str]] = None
@@ -373,6 +384,24 @@ class ACPClient(ACPv2ClientMixin):
                 env, self.stripped_api_keys = subscription_child_env(self.subscription_vendor, env)
                 env["PYTHONUNBUFFERED"] = "1"
 
+            # The peer agent runs under the same OS sandbox as our own tools.
+            # It keeps its own login, state directory and key variables; other
+            # agents' logins and unrelated secrets stay out of reach.
+            from superqode.sandbox import spawn as sandbox_spawn
+            from superqode.sandbox.agent_profiles import allowance_for
+
+            allowance = allowance_for(
+                agent_identity=self.agent_identity,
+                vendor=self.subscription_vendor,
+                command=self.command,
+                argv=self.launch_argv,
+            )
+            self.sandbox_agent_id = allowance.agent_id
+            own_keys = {name: env[name] for name in allowance.env if name in env}
+            filtered = sandbox_spawn.spawn_env(env, extra=own_keys) or dict(env)
+            self.sandbox_dropped_env = sorted(set(env) - set(filtered))
+            env = filtered
+
             # Applied last so a caller can override the defaults above.
             for name, value in (self.extra_env or {}).items():
                 env[str(name)] = str(value)
@@ -390,20 +419,25 @@ class ACPClient(ACPv2ClientMixin):
                 cmd = f"{cmd} --print-logs"
 
             launch = (
-                asyncio.create_subprocess_exec
+                sandbox_spawn.sandboxed_exec
                 if self.launch_argv is not None
-                else asyncio.create_subprocess_shell
+                else sandbox_spawn.sandboxed_shell
             )
-            arguments = self.launch_argv if self.launch_argv is not None else [cmd]
             self._process = await launch(
-                *arguments,
+                self.launch_argv if self.launch_argv is not None else cmd,
+                self.project_root,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
                 if self.launch_argv is not None
                 else asyncio.subprocess.STDOUT,
-                cwd=str(self.project_root),
+                # Already filtered above, with this agent's own keys kept.
                 env=child_env(env),
+                filter_env=False,
+                allow_read=allowance.allow_read,
+                extra_writable=(*allowance.extra_writable, *self._granted_directories()),
+                # An agent cannot work without reaching its model provider.
+                allow_network=True,
                 limit=10 * 1024 * 1024,  # 10MB buffer
                 start_new_session=self.own_process_group,
             )
@@ -441,11 +475,41 @@ class ACPClient(ACPv2ClientMixin):
                 return await self.start()
             finally:
                 self._fallback_attempt = False
-        except Exception as e:
-            self.last_startup_error = str(e) or type(e).__name__
+        except SandboxUnavailable as e:
+            # Fail closed: the agent is never launched unconfined as a fallback.
+            self.last_startup_error = f"Agent not started, the sandbox is unavailable. {e}"
             if self.on_thinking:
                 await self.on_thinking(f"[startup error] {self.last_startup_error}")
             return False
+        except Exception as e:
+            self.last_startup_error = (str(e) or type(e).__name__) + self._sandbox_startup_hint()
+            if self.on_thinking:
+                await self.on_thinking(f"[startup error] {self.last_startup_error}")
+            return False
+
+    def _sandbox_startup_hint(self) -> str:
+        """Say what the sandbox withheld, so a failed sign-in is explainable."""
+        if not self.sandbox_dropped_env:
+            return ""
+        from superqode.sandbox.agent_profiles import resolve_profile
+
+        known = resolve_profile(
+            agent_identity=self.agent_identity,
+            vendor=self.subscription_vendor,
+            command=self.command,
+            argv=self.launch_argv,
+        )
+        agent = self.sandbox_agent_id or "this agent"
+        profile = "" if known else " has no bundled sandbox profile and"
+        names = ", ".join(self.sandbox_dropped_env[:12])
+        if len(self.sandbox_dropped_env) > 12:
+            names += f" and {len(self.sandbox_dropped_env) - 12} more"
+        return (
+            f" [sandbox: '{agent}'{profile} was started without these environment "
+            f"variables: {names}. If it needs one, add it under "
+            f"sandbox.acp.{agent}.env in ~/.superqode.yaml (allow_read and allow_write "
+            "work the same way for its login file and state directory).]"
+        )
 
     async def stop(self) -> None:
         """Stop the ACP agent subprocess."""
@@ -1835,7 +1899,9 @@ class ACPClient(ACPv2ClientMixin):
         if path and path not in self._files_read:
             self._files_read.append(path)
 
-        read_path = self.project_root / path
+        # The agent is sandboxed; this host-side read must not be a way around
+        # its credential deny-list. A refusal is reported, not returned empty.
+        read_path = confine_read(path, self.project_root)
         try:
             text = read_path.read_text(encoding="utf-8", errors="ignore")
 
@@ -1860,7 +1926,8 @@ class ACPClient(ACPv2ClientMixin):
         if path and path not in self._files_modified:
             self._files_modified.append(path)
 
-        write_path = self.project_root / path
+        # Host-side writes obey the same boundary as the sandboxed agent.
+        write_path = confine_write(path, self.project_root)
         write_path.parent.mkdir(parents=True, exist_ok=True)
         write_path.write_text(content, encoding="utf-8")
         return {}
@@ -2104,13 +2171,14 @@ class ACPClient(ACPv2ClientMixin):
         self._terminal_count += 1
         terminal_id = f"terminal-{self._terminal_count}"
 
-        # Build environment
-        env = os.environ.copy()
-        for var in env_vars:
-            env[var["name"]] = var["value"]
-        from superqode.factory.protection import worker_environment
+        from superqode.sandbox import spawn as sandbox_spawn
 
-        env = worker_environment(env)
+        # The command comes from the agent, so it gets the strict policy: the
+        # workspace sandbox with a secret-filtered environment and no
+        # per-agent exemptions. Variables the agent supplies itself are kept.
+        requested = {str(var["name"]): str(var["value"]) for var in env_vars}
+        env = sandbox_spawn.spawn_env(extra=requested)
+        run_cwd = self._terminal_cwd(cwd)
 
         # Build full command
         if args:
@@ -2120,13 +2188,16 @@ class ACPClient(ACPv2ClientMixin):
 
         # Start the process
         try:
-            process = await asyncio.create_subprocess_shell(
+            process = await sandbox_spawn.sandboxed_shell(
                 full_command,
+                run_cwd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 stdin=asyncio.subprocess.PIPE,
-                cwd=cwd or str(self.project_root),
-                env=child_env(env),
+                env=None if env is None else child_env(env),
+                filter_env=False,
+                # The whole workspace stays writable from a subdirectory.
+                extra_writable=self._granted_directories(workspace=True),
             )
 
             self._terminals[terminal_id] = {
@@ -2144,6 +2215,34 @@ class ACPClient(ACPv2ClientMixin):
 
         except Exception as e:
             raise Exception(f"Failed to create terminal: {e}")
+
+    def _granted_directories(self, *, workspace: bool = False) -> tuple:
+        """Directories the user opened for this connection, when writes are allowed.
+
+        Empty in ``read-only`` mode, so these never loosen it.
+        """
+        if resolve_policy(self.project_root).mode != MODE_WORKSPACE_WRITE:
+            return ()
+        extra = tuple(Path(d).expanduser() for d in self.additional_directories)
+        return (self.project_root, *extra) if workspace else extra
+
+    def _terminal_cwd(self, cwd: Optional[str]) -> Path:
+        """The directory an agent terminal runs in: always inside the workspace.
+
+        The sandbox makes the working directory writable, so an agent must not
+        be able to choose one outside the roots the user opened.
+        """
+        if not cwd:
+            return self.project_root
+        target = Path(cwd).expanduser()
+        if not target.is_absolute():
+            target = self.project_root / target
+        target = target.resolve()
+        roots = [self.project_root, *(Path(d).expanduser() for d in self.additional_directories)]
+        for root in roots:
+            if target.is_relative_to(root.resolve()):
+                return target
+        raise Exception(f"Failed to create terminal: {target} is outside the workspace")
 
     async def _read_terminal_output(self, terminal_id: str) -> None:
         """Read output from a terminal process."""

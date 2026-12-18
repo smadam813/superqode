@@ -24,6 +24,11 @@ from uuid import uuid4
 _LIVE = {}
 _LIVE_LOCK = threading.Lock()
 _ACTIVE = ("starting", "running", "unknown")
+# Inside the Docker profile this file is staged beside the kernel server and
+# imported as plain ``commands``: the container is the boundary there and the
+# superqode package is absent. On the host it is ``superqode.rlm.commands`` and
+# every command it starts goes through the OS sandbox.
+_ON_HOST = __name__.partition(".")[0] == "superqode"
 
 
 def clean_env(allowlist=(), overrides=None):
@@ -206,16 +211,27 @@ class CommandBroker:
             )
             db.execute("UPDATE jobs SET signature=? WHERE id=?", (signature, identity))
         try:
-            process = subprocess.Popen(
-                argv,
-                cwd=self.cwd,
-                env=environment,
-                shell=isinstance(argv, str),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=os.name == "posix",
-            )
+            pipes = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "start_new_session": os.name == "posix",
+            }
+            if _ON_HOST:
+                # Model-written commands run under the OS sandbox. The shared
+                # secret filter is applied on top of clean_env, never instead.
+                from superqode.sandbox.spawn import sandboxed_popen
+
+                process = sandboxed_popen(
+                    argv if isinstance(argv, str) else [str(part) for part in argv],
+                    self.cwd,
+                    env=environment,
+                    **pipes,
+                )
+            else:
+                process = subprocess.Popen(  # the container is the boundary
+                    argv, cwd=self.cwd, env=environment, shell=isinstance(argv, str), **pipes
+                )
         except BaseException as exc:
             self._update(identity, state="failed", reason=str(exc), returncode=-1)
             raise
