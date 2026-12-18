@@ -505,7 +505,6 @@ whether commands are confined and recently blocked hosts, and
 - **Secrets inside the workspace.** A `.env` file or any other secret in the project is readable. The deny-list covers well-known credential stores under your home directory. It does not find every secret on disk. Add private paths under `sandbox.deny_read`.
 - **Secrets in environment variables whose names do not match the filter.** See [Shell environment](#shell-environment).
 - **Other local services.** Sockets of services that run commands on request are blocked: tmux, screen, zellij, Docker, Podman, containerd, Colima, Lima, OrbStack and Rancher Desktop at their usual paths or the path in `TMUX`, `DOCKER_HOST` and similar variables, and on Linux the systemd and D-Bus sockets. Any other Unix socket you can open is reachable, and so are services on a local TCP port and, on Linux, abstract sockets. A service that starts while a command is already running on Linux is not blocked for that command.
-- **The `download` tool.** It writes where the model tells it to, outside the sandbox's writable roots. This is fixed together with the network allow-list.
 - **Git metadata on Linux, and nested repositories on every platform.** See [Git](#git).
 - **Installers and commands you trigger.** `superqode agents install`, runtime setup steps and anything you type yourself, including `!` commands in the TUI, run with your full user access.
 - **Remote harnesses and remote MCP servers.** They run under the remote server's controls.
