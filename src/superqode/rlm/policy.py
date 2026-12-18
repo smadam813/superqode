@@ -132,11 +132,14 @@ def gate_feedback(results: Sequence[GateResult]) -> str:
 
 
 def _run_gate(command: str, cwd: Path, timeout: float, output_limit: int) -> GateResult:
+    # A gate runs on a tree the model just changed (its test suite, a Makefile),
+    # so it gets the same OS sandbox and filtered environment as a model command.
+    from superqode.sandbox.spawn import SandboxUnavailable, sandboxed_run
+
     try:
-        completed = subprocess.run(
+        completed = sandboxed_run(
             command,
-            cwd=cwd,
-            shell=True,
+            cwd,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -150,6 +153,10 @@ def _run_gate(command: str, cwd: Path, timeout: float, output_limit: int) -> Gat
             stderr=_bounded(error.stderr, output_limit),
             timed_out=True,
         )
+    except SandboxUnavailable as error:
+        # Not run. Reported as a failed gate so completion is never claimed on
+        # an unverified tree; the message tells the user how to proceed.
+        return GateResult(command=command, returncode=126, stdout="", stderr=str(error))
     return GateResult(
         command=command,
         returncode=completed.returncode,

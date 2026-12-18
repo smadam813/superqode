@@ -10,6 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 import signal
 
+from ..sandbox.spawn import SandboxUnavailable, sandboxed_exec
 from .eval_workspace import changed_files, file_manifest
 
 DEFAULT_PROTECTED = [
@@ -130,9 +131,11 @@ async def _command(config, root):
     # installation in the chosen interpreter must not grade the source checkout.
     environment["PYTHONPATH"] = os.pathsep.join((str(root), str(root / "src")))
     argv = config["argv"]
-    process = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=root,
+    # The grader runs code from a tree the model just modified: confine it to
+    # that tree. The helper also drops credentials from the environment.
+    process = await sandboxed_exec(
+        argv,
+        root,
         env=environment,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
@@ -234,7 +237,12 @@ async def evaluate(config, root: Path, before: dict, snapshot_digest: str):
                 passed &= hashlib.sha256(content).hexdigest() == item["sha256"]
         evidence["files"].append({"path": item["path"], "passed": bool(passed)})
     for command in config.get("commands", []):
-        evidence["commands"].append(await _command(command, root))
+        try:
+            evidence["commands"].append(await _command(command, root))
+        except SandboxUnavailable as exc:
+            return EvaluationResult(
+                evaluator="repository", status="error", reason=str(exc), evidence=evidence
+            )
     passed = all(
         row["passed"] for group in (evidence["files"], evidence["commands"]) for row in group
     )

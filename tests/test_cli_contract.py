@@ -234,8 +234,11 @@ EXPECTED_COMMAND_COUNT = 492
 EXPECTED_HELP_TREE_SHA256 = "d970048e2538e7d0641d52b276532902bf4ec7532acaa16667d3666bb0217014"
 # Click 8.5 renders optional group commands as [COMMAND] and case-insensitive
 # choices in lower case. Both verified renders expose the same command tree.
+# Rebaselined for the root --sandbox help text, which now lists the OS
+# isolation modes. No command was added. Only the Click 8.5 render was
+# recomputed; the older render above predates that help change.
 EXPECTED_MODERN_CLICK_HELP_TREE_SHA256 = (
-    "61ddf5c3bbafd9f60cebf6b1fa601281fb735ade75ae47674181f603c1957ebd"
+    "0da83847fece60acd814f7ae1b73b643e04e85fbb79c00afa6f6bf85c3afaaa3"
 )
 
 

@@ -109,8 +109,10 @@ No Google API key is needed for local execution. The repository also includes
 
 Every coding attempt starts from the same source snapshot in a separate working
 directory. The original project changes only when you explicitly apply the
-selected patch. CodeGem tools run with host permissions: workspace copies do
-not provide an OS sandbox, and commands can affect files outside those copies.
+selected patch. Workspace copies are not a sandbox on their own. CodeGem tools run under the
+default [OS sandbox](safety-permissions.md#os-sandbox), which confines writes to
+the attempt's working directory, temporary directories and package caches. With
+`--sandbox danger-full-access`, commands can affect files outside those copies.
 Use a trusted project and review commands you supply as checks.
 
 Snapshots exclude Git metadata, dependency directories, caches, `.superqode`,

@@ -26,6 +26,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from superqode.sandbox.policy import SandboxUnavailable
+from superqode.sandbox.spawn import plan_spawn, sandboxed_exec, sandboxed_shell
+
 
 @dataclass
 class ExecutionResult:
@@ -145,6 +148,11 @@ class CodeInterpreterTool:
         timeout: float,
     ) -> ExecutionResult:
         """Execute Python code."""
+        try:
+            plan_spawn(["python3"], self.workspace_root)
+        except SandboxUnavailable as e:
+            return ExecutionResult(success=False, output="", error=str(e), exit_code=1)
+
         # Write code to temporary file
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -156,13 +164,12 @@ class CodeInterpreterTool:
             script_file = f.name
 
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "python3",
-                script_file,
-                cwd=str(self.workspace_root),
+            proc = await sandboxed_exec(
+                ["python3", script_file],
+                self.workspace_root,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env={**os.environ, "PYTHONUNBUFFERED": "1"},
+                extra_env={"PYTHONUNBUFFERED": "1"},
             )
 
             try:
@@ -213,12 +220,11 @@ class CodeInterpreterTool:
     ) -> ExecutionResult:
         """Execute a shell command."""
         try:
-            proc = await asyncio.create_subprocess_shell(
+            proc = await sandboxed_shell(
                 command,
-                cwd=str(self.workspace_root),
+                self.workspace_root,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=os.environ.copy(),
             )
 
             try:

@@ -359,9 +359,13 @@ tokens use its long-context prices, and scheduled price changes (Argon from
 effective dates. Context-cache storage and audio input prices are not included.
 Estimates are not a billing statement.
 
-Tools run with the host process's permissions. CodeGem does not provide OS
-isolation or approval prompts, and rejects unsupported sandbox and approval
-policies. Review tasks before running them in projects you trust.
+CodeGem has no approval prompts and rejects specs that ask for a container or
+cloud sandbox backend or an approval profile. Its tools run under the default
+[OS sandbox](safety-permissions.md#os-sandbox): `bash`, `python` and `search`
+start inside it with the secret-filtered environment, and the file tools apply
+the same path rules. With `--sandbox danger-full-access` the tools run with the
+host process's permissions. Review tasks before running them, and read
+[what the sandbox does not cover](safety-permissions.md#what-the-sandbox-does-not-cover).
 
 ## Tested scope and troubleshooting
 

@@ -162,7 +162,7 @@ agent runtimes that do not have a HarnessSpec adapter.
 | `pydanticai` | optional | You want PydanticAI behavior with SuperQode tools and HarnessSpec policy |
 | `rlm` | built-in | You want a native RLM loop where the model receives one persistent Python tool and builds context through code |
 | `rlm-code` | optional | You want RLM Code v0.1.11+ recursive REPL execution, LID context isolation, and native trajectory evidence behind a HarnessSpec |
-| `pipy` | built-in | You want parallel tools, a session tree, and pure host permissions with no approval or sandbox layer |
+| `pipy` | built-in | You want parallel tools, a session tree, and no approval layer. Tools still run under the OS sandbox |
 | `codegem` | built-in | You want a six-tool Python coding loop for Gemini and local Gemma, with native signed Gemini history |
 | `tau` | optional | You want Hugging Face Tau's event-first Python harness and native JSONL sessions behind Harness Protocol |
 | `codex-cli` | external CLI | You want the installed Codex app-server and vendor-owned loop |
@@ -181,9 +181,10 @@ Install it with `uv tool install "superqode[rlm-code]"`; see [RLM Code Integrati
 configuration and safety boundary.
 
 The `pipy` backend runs the native PiPy harness, whose design follows pi.
-It is the one native harness that executes tools with the permissions of the
-process: no approvals, no sandbox, no network policy. Selecting it is opting
-into that posture, and the picker warns before you do. `core` remains the
+It executes every tool call without approvals, an execution policy or a
+network policy. Its tools still run under the default
+[OS sandbox](safety-permissions.md#os-sandbox). Selecting it is opting into
+that posture, and the picker warns before you do. `core` remains the
 default harness. See [PiPy](pipy.md).
 
 The `rlm` backend is SuperQode's native recursive-language-model harness. The

@@ -14,6 +14,9 @@ from typing import Any, Dict, Optional
 
 from .base import Tool, ToolResult, ToolContext
 from .validation import (
+    ACCESS_READ,
+    SandboxPathError,
+    confine_tool_access,
     validate_path_in_search_scope,
     validate_path_in_working_directory,
 )
@@ -355,11 +358,20 @@ class WriteFileTool(Tool):
                             **diff_metadata,
                         },
                     )
+                except SandboxPathError:
+                    raise
                 except ValueError:
-                    # Path is outside project root, write directly
+                    # The validated path is not under the tracking session's
+                    # project root (the session is rooted elsewhere, or one of
+                    # the two is spelled through a symlink), so it cannot be
+                    # tracked. It may only be written directly if the sandbox
+                    # policy allows that location.
                     pass
 
-            # Direct write (no workspace tracking or outside project)
+            # Direct write (no workspace tracking or outside project). The
+            # validator already confined this path; check again immediately
+            # before the write so no branch above can reach it unconfined.
+            confine_tool_access(file_path, ctx.working_directory)
             file_path.parent.mkdir(parents=True, exist_ok=True)
             observations.write(file_path, content.encode("utf-8"), require_read=True)
             record_file_read(
@@ -443,9 +455,12 @@ class CreateFileTool(Tool):
                             **diff_metadata,
                         },
                     )
+                except SandboxPathError:
+                    raise
                 except ValueError:
                     pass
 
+            confine_tool_access(file_path, ctx.working_directory)
             file_path.parent.mkdir(parents=True, exist_ok=True)
             with file_path.open("x", encoding="utf-8") as stream:
                 stream.write(content)
@@ -525,7 +540,9 @@ class ListDirectoryTool(Tool):
             entries = []
 
             if recursive:
-                entries = self._list_recursive(dir_path, dir_path, max_depth, 0, path_filter)
+                entries = self._list_recursive(
+                    dir_path, dir_path, max_depth, 0, path_filter, ctx.working_directory
+                )
             else:
                 for entry in sorted(dir_path.iterdir()):
                     if entry.name == ".git" or path_filter.match(Path(entry.name)):
@@ -549,6 +566,7 @@ class ListDirectoryTool(Tool):
         max_depth: int,
         depth: int,
         path_filter=None,
+        working_directory: Optional[Path] = None,
     ) -> list:
         """Recursively list directory contents while respecting .gitignore."""
         if depth >= max_depth:
@@ -574,8 +592,16 @@ class ListDirectoryTool(Tool):
 
                 if is_dir:
                     entries.append(f"{indent}[DIR] {rel_path}/")
+                    if entry.is_symlink() and working_directory is not None:
+                        # Do not walk through a link into a protected location.
+                        try:
+                            confine_tool_access(entry, working_directory, ACCESS_READ)
+                        except SandboxPathError:
+                            continue
                     entries.extend(
-                        self._list_recursive(base, entry, max_depth, depth + 1, path_filter)
+                        self._list_recursive(
+                            base, entry, max_depth, depth + 1, path_filter, working_directory
+                        )
                     )
                 else:
                     entries.append(f"{indent}[FILE] {rel_path}")

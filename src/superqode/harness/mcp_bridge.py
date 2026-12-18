@@ -112,6 +112,11 @@ async def create_harness_mcp_runtime(
         return HarnessMCPRuntime(errors=resolution.errors)
 
     manager = MCPClientManager()
+    # The sandbox workspace for stdio servers, and where each was declared.
+    manager.project_dir = Path(cwd) if cwd else Path.cwd()
+    manager.config_sources.update(
+        {name: source for name, source in resolution.sources.items() if name in servers}
+    )
     runtime = HarnessMCPRuntime(
         manager=manager, errors=list(resolution.errors), silicon_allowlist=allowlist
     )
@@ -122,7 +127,11 @@ async def create_harness_mcp_runtime(
         results = await manager.connect_all()
         for server_id, ok in sorted(results.items()):
             if not ok:
-                runtime.errors.append(f"MCP server {server_id!r} did not connect")
+                connection = manager.get_connection(server_id)
+                reason = getattr(connection, "error_message", None)
+                runtime.errors.append(
+                    f"MCP server {server_id!r} did not connect" + (f": {reason}" if reason else "")
+                )
         runtime.tools = (
             []
             if silicon

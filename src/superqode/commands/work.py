@@ -1409,10 +1409,13 @@ def _run_acceptance_command(command: str, *, cwd: Path, timeout: int) -> dict[st
             "stdout": "",
             "stderr": "empty command",
         }
+    from superqode.sandbox.spawn import SandboxUnavailable, sandboxed_run
+
     try:
-        completed = subprocess.run(
+        # Acceptance commands run the model-modified checkout: confine them.
+        completed = sandboxed_run(
             args,
-            cwd=cwd,
+            cwd,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -1426,7 +1429,7 @@ def _run_acceptance_command(command: str, *, cwd: Path, timeout: int) -> dict[st
             "stdout": _preview(exc.stdout or "", 2000),
             "stderr": f"timed out after {timeout}s",
         }
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, SandboxUnavailable) as exc:
         return {
             "command": command,
             "status": "failed",

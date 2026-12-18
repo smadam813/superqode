@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .base import Tool, ToolResult, ToolContext
+from .validation import ACCESS_READ, SandboxPathError, confine_tool_access
 
 
 class LSPTool(Tool):
@@ -129,6 +130,12 @@ Operations:
         target_path = Path(file_path)
         if not target_path.is_absolute():
             target_path = ctx.working_directory / target_path
+
+        # The file's text is read in-process and handed to the language server.
+        try:
+            confine_tool_access(target_path, ctx.working_directory, ACCESS_READ)
+        except SandboxPathError as e:
+            return ToolResult(success=False, output="", error=str(e))
 
         if not target_path.exists() and operation != "workspace_symbols":
             return ToolResult(success=False, output="", error=f"File not found: {file_path}")

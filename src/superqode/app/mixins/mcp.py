@@ -183,6 +183,8 @@ class McpMixin:
             )
             for error in resolution.errors:
                 log.add_error(error)
+            for warning in resolution.warnings:
+                log.add_info(warning)
             return
 
         if subcommand in {"login", "logout"}:

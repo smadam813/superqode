@@ -81,6 +81,11 @@ def test_explicit_path_and_inline_only(tmp_path, isolated_home):
 
 
 def test_env_substitution_in_headers_and_commands_are_literal(tmp_path, monkeypatch):
+    # Inline configuration is not the user's own file, so it interpolates from
+    # the secret-filtered environment: plain settings yes, credentials no.
+    monkeypatch.delenv("SUPERQODE_SHELL_ENV_POLICY", raising=False)
+    monkeypatch.delenv("SUPERQODE_SHELL_ENV_ALLOW", raising=False)
+    monkeypatch.setenv("FIXTURE_REGION", "eu-fixture")
     monkeypatch.setenv("FIXTURE_TOKEN", "secret-fixture")
     result = resolve_mcp_config(
         {
@@ -88,7 +93,7 @@ def test_env_substitution_in_headers_and_commands_are_literal(tmp_path, monkeypa
             "mcp_servers": {
                 "remote": {
                     "url": "https://fixture.invalid",
-                    "headers": {"Authorization": "Bearer ${FIXTURE_TOKEN}"},
+                    "headers": {"X-Region": "in ${FIXTURE_REGION}"},
                 },
                 "local": {
                     "command": "echo $(must-not-execute)",
@@ -98,8 +103,10 @@ def test_env_substitution_in_headers_and_commands_are_literal(tmp_path, monkeypa
         },
         cwd=tmp_path,
     )
-    assert result.servers["remote"].config.headers["Authorization"] == "Bearer secret-fixture"
+    assert result.servers["remote"].config.headers["X-Region"] == "in eu-fixture"
     assert result.servers["local"].config.command == "echo $(must-not-execute)"
+    assert result.servers["local"].config.env == {"TOKEN": ""}
+    assert any("${FIXTURE_TOKEN}" in warning for warning in result.warnings)
 
 
 async def test_failed_background_server_does_not_hold_first_prompt(tmp_path, monkeypatch):

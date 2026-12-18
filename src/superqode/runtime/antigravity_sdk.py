@@ -7,6 +7,7 @@ Sign-In/keyring credentials; Google's embeddable SDK supports AI Studio keys.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 from collections.abc import AsyncIterator
@@ -15,7 +16,11 @@ from typing import Any
 
 from ..agent.loop import AgentConfig, AgentMessage, AgentResponse
 from ..harness.events import HarnessEvent
+from ..sandbox.policy import SandboxUnavailable
+from ..sandbox.spawn import loader_safe, spawn_env, wrap_command
 from .errors import RuntimeNotInstalledError
+
+logger = logging.getLogger(__name__)
 
 
 def _require_sdk() -> None:
@@ -53,6 +58,7 @@ class AntigravitySDKRuntime:
             "reasoning_effort": self._reasoning_effort,
             "conversation_id": self.conversation_id,
             "mcp_servers": self._mcp_server_count,
+            "mcp_skipped": dict(self._mcp_skipped),
             "skills": list(self._skills_paths),
         }
 
@@ -75,6 +81,7 @@ class AntigravitySDKRuntime:
         self._active_response: Any = None
         self._event_loop: asyncio.AbstractEventLoop | None = None
         self._mcp_server_count = 0
+        self._mcp_skipped: dict[str, str] = {}
         self._skills_paths = self._discover_skill_paths()
         self._cancelled = False
 
@@ -183,6 +190,9 @@ class AntigravitySDKRuntime:
         return [str(path.resolve()) for path in candidates if path.is_dir()]
 
     def _sdk_mcp_servers(self) -> list[Any]:
+        # Stdio servers left out because they could not be sandboxed:
+        # server id -> reason.
+        self._mcp_skipped = {}
         if not self._include_mcp:
             self._mcp_server_count = 0
             return []
@@ -207,13 +217,24 @@ class AntigravitySDKRuntime:
             if isinstance(config, MCPStdioConfig):
                 if not config.command:
                     continue
+                # The SDK spawns this itself, so hand it the sandboxed command
+                # line, confined to the project, and the filtered environment
+                # plus the server's configured ``env`` block.
+                try:
+                    command, args = wrap_command(config.command, list(config.args), root)
+                except SandboxUnavailable as exc:
+                    reason = f"MCP server {server_id!r} was not started. {exc}"
+                    self._mcp_skipped[server_id] = reason
+                    logger.warning(reason)
+                    continue
+                line, env = loader_safe([command, *args], spawn_env(extra=config.env or None))
                 _reserve_mcp_name(converted_names, sdk_name, server_id)
                 converted.append(
                     antigravity_types.McpStdioServer(
                         name=sdk_name,
-                        command=config.command,
-                        args=list(config.args),
-                        env=dict(config.env) or None,
+                        command=line[0],
+                        args=line[1:],
+                        env=env,
                         timeout_seconds=max(1, int(config.timeout)),
                     )
                 )

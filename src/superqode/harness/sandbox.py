@@ -11,11 +11,9 @@ from __future__ import annotations
 import glob as globlib
 import importlib
 import logging
-import os
 import re
 import shlex
 import shutil
-import subprocess
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -217,27 +215,27 @@ class LocalSandboxBackend:
 
     def write_file(self, path: str, content: str) -> str:
         self._require_write()
-        target = self.resolve(path, must_exist=False)
+        target = self.resolve(path, must_exist=False, write=True)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         return f"Wrote {self.relative(target)}"
 
     def write_bytes(self, path: str, content: bytes) -> str:
         self._require_write()
-        target = self.resolve(path, must_exist=False)
+        target = self.resolve(path, must_exist=False, write=True)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
         return f"Wrote {self.relative(target)}"
 
     def mkdir(self, path: str, *, recursive: bool = True) -> str:
         self._require_write()
-        target = self.resolve(path, must_exist=False)
+        target = self.resolve(path, must_exist=False, write=True)
         target.mkdir(parents=recursive, exist_ok=recursive)
         return f"Created {self.relative(target)}"
 
     def rm(self, path: str, *, recursive: bool = False, force: bool = False) -> str:
         self._require_write()
-        target = self.resolve(path, must_exist=False)
+        target = self.resolve(path, must_exist=False, write=True)
         if not target.exists():
             if force:
                 return f"Removed {self.relative(target)}"
@@ -252,7 +250,7 @@ class LocalSandboxBackend:
 
     def edit_file(self, path: str, old: str, new: str, *, replace_all: bool = False) -> str:
         self._require_write()
-        target = self.resolve(path)
+        target = self.resolve(path, write=True)
         content = target.read_text(encoding="utf-8", errors="replace")
         count = content.count(old)
         if count == 0:
@@ -268,7 +266,7 @@ class LocalSandboxBackend:
         regex = re.compile(pattern)
         matches: list[str] = []
         for file_path in files:
-            if not file_path.is_file():
+            if not file_path.is_file() or not self._policy_allows_read(file_path):
                 continue
             for index, line in enumerate(
                 file_path.read_text(encoding="utf-8", errors="replace").splitlines(),
@@ -296,16 +294,24 @@ class LocalSandboxBackend:
         workdir = self.resolve(cwd or ".")
         if not workdir.is_dir():
             raise NotADirectoryError(cwd or ".")
-        completed = subprocess.run(
-            command,
-            cwd=workdir,
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-            env={**os.environ, **self.env, **(env or {})},
-        )
+        from superqode.sandbox.policy import SandboxUnavailable
+        from superqode.sandbox.spawn import sandboxed_run
+
+        try:
+            # The connector's own ``env`` and the caller's are configured on
+            # purpose; the inherited environment goes through the secret filter.
+            completed = sandboxed_run(
+                command,
+                workdir,
+                workspace=self.root,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                extra_env={**self.env, **(env or {})},
+            )
+        except SandboxUnavailable as exc:
+            return SandboxShellResult(command=command, exit_code=126, stderr=str(exc))
         return SandboxShellResult(
             command=command,
             exit_code=completed.returncode,
@@ -313,7 +319,13 @@ class LocalSandboxBackend:
             stderr=completed.stderr,
         )
 
-    def resolve(self, path: str, *, must_exist: bool = True) -> Path:
+    def resolve(self, path: str, *, must_exist: bool = True, write: bool = False) -> Path:
+        """Resolve *path* inside the root and apply the isolation policy.
+
+        Raises ``SandboxViolation`` (a ``PermissionError``) when the policy
+        denies the path: a credential location, or a write outside the
+        writable roots.
+        """
         raw = str(path or ".")
         if raw in {"/", "/workspace"}:
             raw = "."
@@ -329,6 +341,12 @@ class LocalSandboxBackend:
             target.relative_to(self.root)
         except ValueError as exc:
             raise ValueError(f"Path escapes sandbox root: {path}") from exc
+        from superqode.sandbox.policy import confine_read, confine_write
+
+        if write:
+            confine_write(target, self.root)
+        else:
+            confine_read(target, self.root)
         if must_exist and not target.exists():
             raise FileNotFoundError(path)
         return target
@@ -349,6 +367,16 @@ class LocalSandboxBackend:
             size=0 if path.is_dir() else stat.st_size,
             mtime=stat.st_mtime,
         )
+
+    def _policy_allows_read(self, path: Path) -> bool:
+        """False for a file under the root that the isolation policy denies."""
+        from superqode.sandbox.policy import SandboxViolation, confine_read
+
+        try:
+            confine_read(path, self.root)
+        except SandboxViolation:
+            return False
+        return True
 
     def _require_read(self) -> None:
         if not self.policy.allow_read:

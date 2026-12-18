@@ -32,6 +32,24 @@ ACP agents provide:
 
 ---
 
+## OS sandbox
+
+A peer agent that SuperQode starts through its ACP client runs inside the
+[OS sandbox](../advanced/safety-permissions.md#os-sandbox) by default. It can write to the project, read its
+own login, write its own state directory and keep its own key variables. Other
+agents' logins, `~/.ssh`, cloud credentials and unrelated API keys are out of
+reach, and network access is always allowed. Built-in profiles exist for
+`claude`, `codex`, `gemini`, `grok`, `copilot`, `opencode`, `qwen`, `cursor`,
+`droid` and `pydantic-coder`. Any other agent starts with no allowance and
+usually cannot sign in until you add `sandbox.acp.<id>` entries in
+`~/.superqode.yaml`. An agent launched through a wrapper such as `npx` is not
+identified by its name; bind the exact command with `sandbox.acp.<id>.command`.
+See [Peer agents](../advanced/safety-permissions.md#peer-agents).
+
+The vendor agent still applies its own approvals and policies inside that
+boundary. Vendor CLIs and SDK runtimes that SuperQode starts outside the ACP
+client are [not sandboxed](../advanced/safety-permissions.md#what-the-sandbox-does-not-cover).
+
 ## Quick Start
 
 ```bash
@@ -104,7 +122,10 @@ not part of this connector.
 
 File writes, shell commands and every MCP tool call require approval. The
 opened project supplies the workspace and repository instructions. Approved
-shell commands run as your user; this connector does not supply an OS sandbox.
+shell commands run as your user. The connector has no sandbox of its own. When
+SuperQode starts it, the whole connector runs inside the default
+[OS sandbox](../advanced/safety-permissions.md#peer-agents) with the `pydantic-coder` profile; another ACP
+client that launches it gets no sandbox from SuperQode.
 Delegation is disabled. MCP servers configured in SuperQode are passed into
 the session, with permission prompts before tool execution.
 

@@ -24,10 +24,14 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from superqode.sandbox.policy import SandboxUnavailable, SandboxViolation, confine_write
+from superqode.sandbox.spawn import sandboxed_exec
 
 
 @dataclass
@@ -212,12 +216,13 @@ class ApplyPatchTool:
 
         try:
             # Run git apply --check
-            proc = await asyncio.create_subprocess_exec(
-                "git",
-                "apply",
-                "--check",
-                patch_file,
-                cwd=str(self.workspace_root),
+            # The sandbox wrapper exists even when git does not, so look for
+            # git here to keep the manual fallback.
+            if shutil.which("git") is None:
+                raise FileNotFoundError("git")
+            proc = await sandboxed_exec(
+                ["git", "apply", "--check", patch_file],
+                self.workspace_root,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -241,6 +246,13 @@ class ApplyPatchTool:
                     dry_run=True,
                 )
 
+        except SandboxUnavailable as e:
+            return PatchResult(
+                success=False,
+                message="Patch validation failed",
+                errors=[str(e)],
+                dry_run=True,
+            )
         except FileNotFoundError:
             # Git not available, try manual validation
             return await self._validate_patch_manual(patch)
@@ -288,6 +300,21 @@ class ApplyPatchTool:
 
     async def _apply_patch(self, patch: str) -> PatchResult:
         """Apply a patch to the workspace."""
+        # The isolation policy decides where writes may land, including when
+        # ``allow_outside_workspace`` is set: the workspace itself and every
+        # file the patch names must be writable.
+        try:
+            confine_write(self.workspace_root, self.workspace_root)
+            for op in self._parse_patch(patch):
+                confine_write(self.workspace_root / op.path, self.workspace_root)
+        except SandboxViolation as e:
+            return PatchResult(
+                success=False,
+                message="Failed to apply patch",
+                errors=[str(e)],
+                dry_run=False,
+            )
+
         # Write patch to temporary file
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -299,11 +326,11 @@ class ApplyPatchTool:
 
         try:
             # Run git apply
-            proc = await asyncio.create_subprocess_exec(
-                "git",
-                "apply",
-                patch_file,
-                cwd=str(self.workspace_root),
+            if shutil.which("git") is None:
+                raise FileNotFoundError("git")
+            proc = await sandboxed_exec(
+                ["git", "apply", patch_file],
+                self.workspace_root,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -326,6 +353,13 @@ class ApplyPatchTool:
                     dry_run=False,
                 )
 
+        except SandboxUnavailable as e:
+            return PatchResult(
+                success=False,
+                message="Failed to apply patch",
+                errors=[str(e)],
+                dry_run=False,
+            )
         except FileNotFoundError:
             # Git not available, try manual application
             return await self._apply_patch_manual(patch)

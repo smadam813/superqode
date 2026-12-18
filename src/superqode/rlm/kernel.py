@@ -13,7 +13,6 @@ import contextlib
 import io
 import pickle
 import re
-import subprocess
 import threading
 import traceback
 from dataclasses import dataclass
@@ -22,6 +21,7 @@ from typing import Any, Sequence, cast
 
 from superqode.pipy.messages import TextContent
 from superqode.pipy.tools.base import AgentTool, AgentToolResult
+from superqode.sandbox.spawn import sandboxed_run
 
 from .context import ContextPolicy, RLMContext
 from .sandbox import (
@@ -181,16 +181,26 @@ class Shell:
         env: dict[str, str] | None = None,
     ) -> ShellResult:
         ensure_command(self.sandbox, command)
-        shell = isinstance(command, str)
-        completed = subprocess.run(
-            command,
-            cwd=self.cwd,
-            shell=shell,
+        # Model-written commands run under the OS sandbox, on top of the RLM
+        # policy checks above. An explicit RLM ``env_allowlist`` is the user's
+        # own list and is passed as given. Without one the shared secret
+        # filter applies, so host API keys do not reach these commands.
+        overrides = {str(key): str(value) for key, value in dict(env or {}).items()}
+        if self.sandbox.env_allowlist:
+            environment: dict[str, Any] = {
+                "env": resolved_env(self.sandbox, overrides),
+                "filter_env": False,
+            }
+        else:
+            environment = {"env": resolved_env(self.sandbox), "extra_env": overrides}
+        completed = sandboxed_run(
+            command if isinstance(command, str) else [str(part) for part in command],
+            self.cwd,
             capture_output=True,
             text=True,
             timeout=timeout,
             check=False,
-            env=resolved_env(self.sandbox, env),
+            **environment,
         )
         display = command if isinstance(command, str) else " ".join(map(str, command))
         return ShellResult(display, completed.returncode, completed.stdout, completed.stderr)

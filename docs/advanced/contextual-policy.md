@@ -35,6 +35,7 @@ defaults:
 
 guardrails:
   shell_env: filter-secrets
+  sandbox: workspace-write    # minimum OS sandbox mode: workspace-write | read-only
   network_strict: true
   allowed_hosts:
     - api.internal.example
@@ -115,6 +116,6 @@ The first brokered tools are `fetch` and `web_fetch`. Shell commands receive a f
 - Built-in and bridged SuperQode tools use the same governed execution wrapper.
 - HarnessKernel enforces request and response phases for normal harness runs.
 - WorkOrders add their own policy layer and secure defaults.
-- A sandbox remains necessary for operating-system-level filesystem and network confinement.
+- A sandbox remains necessary for operating-system-level filesystem and network confinement. The [OS sandbox](safety-permissions.md#os-sandbox) is on by default. `guardrails.sandbox` sets a minimum mode: it can tighten the user's mode and can never loosen it.
 - External native runtimes can enforce their own additional rules; SuperQode never interprets a runtime's weaker result as permission to override an organization denial.
 

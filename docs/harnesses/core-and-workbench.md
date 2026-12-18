@@ -69,7 +69,7 @@ Core, Workbench, and No-Tool route through `LiteLLMGateway` (supporting `ollama`
 | Feature | Core | Workbench | No-Tool | RLM | PiPy | SystemOne |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Tools** | 4 (`read/write/edit/bash`) | 17 + web + MCP | 0 | 1 (`python`) | 4 + MCP bridge | Deferred `full` + Jev judge |
-| **Approvals & Sandbox** | Full (`balanced` + OS/Docker/Apple Container) | Full (`balanced` + checks) | Denied | Host / Docker / Monty (no prompts) | Pure host + contextual policy | Shadow-by-default + hard policy |
+| **Approvals & Sandbox** | Full (`balanced` + OS/Docker/Apple Container) | Full (`balanced` + checks) | Denied | Host / Docker / Monty (no prompts) | No approvals, default OS sandbox + contextual policy | Shadow-by-default + hard policy |
 | **Best Use Case** | Lean, low-overhead coding & clean benchmarks | Full daily repository engineering | Pure model-only ablation baseline | Long-horizon recursive code & data analysis | Pi-compatible lossless tree sessions | Bounded decision gating & tool pruning |
 
 ---

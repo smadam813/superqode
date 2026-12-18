@@ -75,7 +75,7 @@ sq factory authorize WORK_ID --proof .superqode/release-proof.json
 sq factory apply WORK_ID --candidate-id ARTIFACT_ID --candidate-digest SHA256_DIGEST
 ```
 
-- Evaluator files are removed from every task worktree before agents start. With `SUPERQODE_SANDBOX` on, the worker sandbox also masks them. Attempts to read or write them are recorded, and edits are dropped.
+- Evaluator files are removed from every task worktree before agents start. The worker sandbox also masks them. Attempts to read or write them are recorded, and edits are dropped.
 - Verification reports each acceptance check as passed, failed, blocked or never ran, and each requirement as covered, failed, blocked or uncovered.
 - SuperGauge gives **ship**, **hold** or **reject** for the exact candidate. Model judges may hold or reject but never approve.
 - Release requires a SuperGauge record at the level set in `governance.release_gauge` (default L2) with a ship verdict, bound to the same revision and candidate, and then a human signature. Neither alone is enough.

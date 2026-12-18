@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from superqode.sandbox.spawn import SandboxUnavailable, sandboxed_run
+
 from .definition import project_path
 from .runtime import factory_store, is_factory_order
 from .snapshot import canonical, digest
@@ -81,9 +83,11 @@ def run_monitor_check(
             commit,
         )
         try:
-            proc = subprocess.run(
+            # The command runs the delivered tree's own code: confine it to
+            # the temporary checkout.
+            proc = sandboxed_run(
                 shlex.split(check_cmd),
-                cwd=checkout,
+                checkout,
                 capture_output=True,
                 text=True,
                 timeout=max(1, min(300, int(timeout))),
@@ -98,7 +102,7 @@ def run_monitor_check(
         except subprocess.TimeoutExpired:
             passed, returncode, stdout, stderr = False, -1, "", ""
             error = f"Monitor command timed out after {timeout}s"
-        except OSError as exc:
+        except (OSError, SandboxUnavailable) as exc:
             passed, returncode, stdout, stderr = False, -1, "", ""
             error = str(exc)
         finally:

@@ -358,7 +358,7 @@ async def test_list_directory_and_pipy_search_respect_gitignore(tmp_path):
     assert "notes.secret" not in deep.output
     assert "big.txt" not in deep.output
 
-    candidates = [p.name for p in await _candidate_files(tmp_path)]
+    candidates = [p.name for p in await _candidate_files(tmp_path, tmp_path)]
     assert "kept.py" in candidates
     assert "notes.secret" not in candidates
     assert "big.txt" not in candidates

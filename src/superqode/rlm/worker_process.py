@@ -85,7 +85,7 @@ async def run_durable_child(
         _atomic_json(request_path, request)
         with log_path.open("ab") as log:
             process = subprocess.Popen(  # noqa: S603 - fixed module invocation
-                [sys.executable, "-m", "superqode.rlm.worker", str(request_path)],
+                [sys.executable, "-P", "-m", "superqode.rlm.worker", str(request_path)],
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,

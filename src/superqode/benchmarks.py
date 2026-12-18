@@ -16,6 +16,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from superqode.sandbox.spawn import SandboxUnavailable, sandboxed_popen
+
 
 @dataclass(frozen=True)
 class BenchmarkTarget:
@@ -49,16 +51,24 @@ def is_target_available(target: BenchmarkTarget) -> bool:
     return bool(target.command) and shutil.which(target.command[0]) is not None
 
 
-def _run(argv, cwd, timeout):
-    """Terminate the owned process group on deadline, including its children."""
-    process = subprocess.Popen(
-        argv,
-        cwd=cwd,
+def _run(argv, cwd, timeout, **sandbox):
+    """Run a manifest command inside the OS sandbox, confined to *cwd*.
+
+    The benchmark workspace is the only project directory the command may
+    write to. Raises ``SandboxUnavailable`` when the isolation policy needs a
+    sandbox this host cannot provide: the command is never run unconfined.
+    Terminates the owned process group on deadline, including its children.
+    """
+    process = sandboxed_popen(
+        [str(part) for part in argv],
+        cwd,
+        workspace=cwd,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         stdin=subprocess.DEVNULL,
         start_new_session=os.name == "posix",
+        **sandbox,
     )
     try:
         stdout, stderr = process.communicate(timeout=timeout)
@@ -73,6 +83,26 @@ def _run(argv, cwd, timeout):
             process.kill()
         stdout, stderr = process.communicate()
         return process.returncode, stdout, stderr, True
+
+
+def _target_sandbox(command, cwd):
+    """Spawn options for the agent under test.
+
+    It is a peer coding agent: it needs the network, and keeps its own login,
+    state directory and key variables when its program identifies it (a
+    manifest cannot name a profile). Everything else stays out of reach.
+    """
+    from superqode.sandbox.agent_profiles import allowance_for, confined_agent_env
+
+    allowance = allowance_for(argv=list(command), cwd=cwd)
+    env, _ = confined_agent_env(allowance, dict(os.environ))
+    return {
+        "env": env,
+        "filter_env": False,
+        "allow_read": allowance.allow_read,
+        "extra_writable": allowance.extra_writable,
+        "allow_network": True,
+    }
 
 
 def _digest(path):
@@ -205,7 +235,10 @@ def run_benchmark_task(task: BenchmarkTask, target: BenchmarkTarget) -> dict[str
     try:
         protected = _protected(task.cwd, task.protected_paths)
         code, stdout, stderr, timed_out = _run(
-            [*target.command, task.prompt], task.cwd, task.timeout_seconds
+            [*target.command, task.prompt],
+            task.cwd,
+            task.timeout_seconds,
+            **_target_sandbox(target.command, task.cwd),
         )
         duration = time.monotonic() - started
         checks = []
@@ -261,6 +294,14 @@ def run_benchmark_task(task: BenchmarkTask, target: BenchmarkTarget) -> dict[str
             "output_sha256": hashlib.sha256(stdout.encode()).hexdigest(),
             **usage,
             **context,
+        }
+    except SandboxUnavailable as error:
+        # Fail closed: neither the agent nor a grader ran unconfined.
+        return {
+            **identity,
+            "status": "failed",
+            "reason": f"sandbox unavailable, nothing was run: {error}",
+            "duration_seconds": round(time.monotonic() - started, 3),
         }
     except (OSError, ValueError) as error:
         return {

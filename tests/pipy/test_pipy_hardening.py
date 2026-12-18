@@ -171,7 +171,7 @@ async def test_headless_refuses_pure_permissions_without_opt_in(monkeypatch):
         await run_headless("hi", "anthropic", "claude-opus-5", profile_name="pipy")
 
     message = str(error.value)
-    assert "permissions of this process" in message
+    assert "without approval prompts" in message and "OS sandbox" in message
     assert "SUPERQODE_PURE_PERMISSIONS_HEADLESS=1" in message
     assert "--harness core" in message
 

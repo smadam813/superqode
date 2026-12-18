@@ -16,12 +16,11 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from superqode.herdr import child_env
 from superqode.pipy.messages import TextContent
 from superqode.pipy.signals import is_aborted
 from superqode.pipy.tools.base import AgentTool, AgentToolResult
 from superqode.pipy.tools.files import create_read_tool, create_write_tool, create_edit_tool
-from superqode.pipy.tools.paths import json_schema
+from superqode.pipy.tools.paths import ACCESS_READ, json_schema, read_filter, resolve_to_cwd
 
 TOOL_NAMES = ("read", "write", "edit", "search", "python", "bash")
 READ_ONLY_TOOLS = frozenset({"read", "search"})
@@ -32,8 +31,10 @@ _STREAM_UPDATE_INTERVAL = 0.1
 
 def _python_search(cwd: Path, pattern: str, rel_path: str, *, files_only: bool, signal=None) -> str:
     """Bounded pure-Python fallback for search when ripgrep (rg) is not installed."""
-    root = (cwd / rel_path).resolve() if rel_path and rel_path != "." else cwd.resolve()
+    root = resolve_to_cwd(rel_path or ".", cwd, ACCESS_READ).resolve()
     cwd_resolved = cwd.resolve()
+    # A file in the tree may be a link to a credential location.
+    readable = read_filter(cwd)
     if not root.exists():
         raise RuntimeError(f"Search path does not exist: {rel_path}")
     matches: list[str] = []
@@ -63,6 +64,8 @@ def _python_search(cwd: Path, pattern: str, rel_path: str, *, files_only: bool, 
     for path in candidates:
         if is_aborted(signal):
             raise RuntimeError("Command aborted")
+        if not readable(path):
+            continue
         try:
             raw = path.read_bytes()
         except OSError:
@@ -91,26 +94,30 @@ def _iter_search_files(root: Path):
 
 
 async def _process(argv, cwd, args, signal=None, on_update=None, *, extra_env=None):
-    """Drain without unbounded RAM; kill the process group on timeout/cancel."""
+    """Drain without unbounded RAM; kill the process group on timeout/cancel.
+
+    The process starts under the isolation policy with *cwd* as its workspace
+    and the filtered shell environment (no Herdr pane variables, no secrets,
+    no push credentials inside a Factory worker). ``SandboxUnavailable``
+    propagates when confinement is required and unavailable: nothing runs and
+    the loop reports the message as a failed tool result.
+    """
     timeout = min(300.0, max(0.1, float(args.get("timeout", 60))))
     if is_aborted(signal):
         raise RuntimeError("Command aborted")
-    from superqode.factory.protection import worker_environment
+    from superqode.sandbox.spawn import sandboxed_exec
 
-    env = child_env(
-        {
-            **os.environ,
-            **(extra_env or {}),
-            "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""),
-        }
-    )
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=str(cwd),
+    proc = await sandboxed_exec(
+        argv,
+        cwd,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
-        env=worker_environment(env),
+        # Added after the secret filter: values this tool sets on purpose.
+        extra_env={
+            **(extra_env or {}),
+            "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""),
+        },
         start_new_session=os.name == "posix",
     )
     retained = bytearray()
@@ -283,6 +290,8 @@ def create_tools(cwd: Path, *, config: dict | None = None) -> list[AgentTool]:
                     raise RuntimeError("Bash is required for CodeGem's bash tool")
                 argv = [shell, "--noprofile", "--norc", "-c", args["command"]]
             else:
+                # Refuse a denied path up front, with the policy's message.
+                resolve_to_cwd(args.get("path") or ".", cwd, ACCESS_READ)
                 rg = shutil.which("rg")
                 if not rg:
                     text = await asyncio.to_thread(

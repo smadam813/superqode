@@ -24,23 +24,39 @@ In the TUI, open `:connect` and select **PiPy**. The row is labelled
 `:harness` lists it alongside the full catalogue. The aliases `pi` and
 `pi-python` resolve to the same harness.
 
-## Pure host permissions and contextual policy
+## No approvals, OS sandbox and contextual policy
 
-PiPy executes tools with the permissions of the process that launched
-SuperQode. It has no interactive approval flow or OS sandbox. The hosting
-adapter enforces active contextual call/result policy, including when reusing
-an outcome from a WorkOrder. Selecting PiPy does not grant approval or sandbox
-support to the harness.
+PiPy has no interactive approval flow, no permission manager and no execution
+policy. Every tool call the model makes runs without a prompt.
 
-Use `core` or `workbench` when those execution controls are required:
+PiPy tools do run under the same [OS sandbox](safety-permissions.md#os-sandbox)
+as the other native harnesses. The `bash` tool and the search helper start
+their processes inside the sandbox, with the secret-filtered environment. The
+`read`, `write` and `edit` tools apply the same credential deny-list, writable
+roots and protected paths in process. In the default `workspace-write` mode a
+PiPy session cannot read `~/.ssh` or write outside the project, temporary
+directories and package caches. When the host has no sandbox backend, `bash`
+calls fail instead of running unconfined. `--sandbox danger-full-access`
+removes these limits, and then PiPy tools run with the permissions of the
+process that launched SuperQode.
+
+The harness spec still declares `execution_policy.sandbox: none`. That field
+selects an execution backend, and PiPy supports only local execution. It does
+not turn the OS sandbox off.
+
+The hosting adapter enforces active contextual call/result policy, including
+when reusing an outcome from a WorkOrder.
+
+Use `core` or `workbench` when approval prompts or an execution policy are
+required:
 
 ```bash
 superqode --harness core
 ```
 
-The independent `superqode.pipy` library does not import the approval manager,
-permission manager, or sandbox. Its hosting adapter supplies policy checks;
-import-graph tests preserve the library boundary.
+The independent `superqode.pipy` library does not import the approval manager
+or the permission manager. Its tools resolve paths and start processes through
+SuperQode's isolation policy, and its hosting adapter supplies policy checks.
 
 Configured integrations use SuperQode's shared MCP manager. PiPy exposes
 `mcp_search` and `mcp_call` with deferred schemas, typed tool images and structured

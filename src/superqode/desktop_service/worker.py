@@ -325,10 +325,13 @@ def check(request, directory):
     if not command or len(command) > 4000:
         raise ValueError("Enter a check command")
     emit("stage", {"message": f"Running {command}"})
-    process = subprocess.Popen(
+    from superqode.sandbox.spawn import sandboxed_popen
+
+    # The command is the project's own check: confine it to the project. With
+    # no OS sandbox on this host this raises, and the job ends as an error.
+    process = sandboxed_popen(
         command,
-        shell=True,
-        cwd=request["cwd"],
+        request["cwd"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

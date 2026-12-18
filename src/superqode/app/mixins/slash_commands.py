@@ -1573,53 +1573,92 @@ class SlashCommandMixin:
         log.add_success(f"Exported {export_format} transcript -> {out_path}")
 
     def _handle_sandbox(self, args: str, log: ConversationLog) -> None:
-        """Show or set the local OS command sandbox.
+        """Show or set the OS sandbox mode for agent commands.
 
-        ``:sandbox`` shows status; ``:sandbox <off|workspace-write|read-only>``
-        sets the mode for this session. When active, shell commands are confined
-        to the workspace (and network is denied in read-only) via the OS sandbox
-        (macOS Seatbelt / Linux bubblewrap).
+        ``:sandbox`` shows status. ``:sandbox <workspace-write|read-only|
+        danger-full-access>`` sets the mode for this session (``off`` is accepted
+        as another name for ``danger-full-access``). Confined modes run agent
+        commands inside the OS sandbox (macOS Seatbelt / Linux bubblewrap):
+        ``workspace-write`` limits writes to the workspace, ``read-only`` also
+        denies writes and network. ``danger-full-access`` runs them unconfined.
         """
-        from superqode.sandbox.local_sandbox import (
+        from superqode.sandbox.local_sandbox import sandbox_status
+        from superqode.sandbox.policy import (
+            MODE_DANGER,
             MODE_OFF,
             MODE_READ_ONLY,
             MODE_WORKSPACE_WRITE,
-            sandbox_status,
+            set_session_mode,
         )
 
-        valid = {MODE_OFF, MODE_WORKSPACE_WRITE, MODE_READ_ONLY}
+        choices = (MODE_WORKSPACE_WRITE, MODE_READ_ONLY, MODE_DANGER)
         arg = (args or "").strip().lower()
         if arg:
-            if arg not in valid:
-                log.add_error(f"Unknown sandbox mode '{arg}'. Use: {', '.join(sorted(valid))}")
+            requested = MODE_DANGER if arg == MODE_OFF else arg
+            if requested not in choices:
+                log.add_error(f"Unknown sandbox mode '{arg}'. Use: {', '.join(choices)}")
                 return
-            os.environ["SUPERQODE_SANDBOX"] = arg
+            set_session_mode(requested)
             status = sandbox_status()
-            if arg != MODE_OFF and not status["available"]:
+            if status["mode"] != requested:
+                # Project config or governance can only tighten the user's choice.
                 log.add_info(
-                    f"Sandbox mode set to '{arg}', but no backend is available on this system "
-                    "(needs macOS sandbox-exec or Linux bwrap). Commands run unconfined."
+                    f"Sandbox mode stays '{status['mode']}' (required by {status['source']}); "
+                    f"'{requested}' would loosen it."
+                )
+            elif status["blocked"]:
+                log.add_error(
+                    f"Sandbox mode set to '{requested}', but agent commands are refused. "
+                    + status["help"]
+                )
+            elif not status["active"]:
+                log.add_error(
+                    f"Sandbox OFF ({requested}): agent commands now run without isolation, "
+                    "with your full user access to files, credentials and network. "
+                    "Restore with :sandbox workspace-write."
                 )
             else:
-                log.add_success(f"🛡 Sandbox mode set to '{arg}'.")
+                log.add_success(
+                    f"🛡 Sandbox mode set to '{requested}'. Agent commands are confined."
+                )
             return
 
         status = sandbox_status()
+        mode = MODE_DANGER if status["mode"] == MODE_OFF else status["mode"]
+        if status["blocked"]:
+            state, state_style = "refused", THEME["error"]
+        elif status["active"]:
+            state, state_style = "confined", THEME["success"]
+        else:
+            state, state_style = "UNCONFINED: running without isolation", THEME["error"]
         t = Text()
         t.append("\n🛡 Command sandbox\n", style=f"bold {THEME['purple']}")
-        t.append(f"  Mode:      {status['mode']}\n", style=THEME["text"])
+        t.append(f"  Mode:      {mode}\n", style=THEME["text"])
+        t.append(f"  Source:    {status['source']}\n", style=THEME["text"])
         t.append(f"  Backend:   {status['backend']}\n", style=THEME["text"])
-        t.append(
-            f"  Active:    {'yes' if status['active'] else 'no'}\n",
-            style=THEME["success"] if status["active"] else THEME["muted"],
-        )
+        t.append(f"  Commands:  {state}\n", style=state_style)
+        if status["blocked"]:
+            t.append(f"  {status['help']}\n", style=THEME["error"])
+        elif not status["active"]:
+            t.append(
+                "  Agent commands have your full user access to files, credentials and "
+                "network. Restore with :sandbox workspace-write.\n",
+                style=THEME["error"],
+            )
+        else:
+            t.append(
+                f"  Denied:    {len(status['deny_read'])} credential paths\n", style=THEME["text"]
+            )
+            t.append("  Writable:\n", style=THEME["text"])
+            for root in status["writable"]:
+                t.append(f"    {root}\n", style=THEME["muted"])
         t.append("\n  Modes: ", style=THEME["dim"])
-        t.append("off", style=THEME["cyan"])
-        t.append(" · ", style=THEME["dim"])
         t.append("workspace-write", style=THEME["cyan"])
         t.append(" (write workspace, network on) · ", style=THEME["dim"])
         t.append("read-only", style=THEME["cyan"])
-        t.append(" (no writes/network)\n", style=THEME["dim"])
+        t.append(" (no writes/network) · ", style=THEME["dim"])
+        t.append("danger-full-access", style=THEME["cyan"])
+        t.append(" (no isolation)\n", style=THEME["dim"])
         t.append("  Set with :sandbox <mode>\n", style=THEME["dim"])
         try:
             from superqode.agent.network_policy import load_allowlist, strict_mode
@@ -3837,30 +3876,66 @@ class SlashCommandMixin:
                         stream.close()
 
         if method == "terminal/create":
-            command = params.get("command", "")
-            args = params.get("args", [])
-            cwd = params.get("cwd", os.getcwd())
-            env_vars = params.get("env", [])
+            import shutil
+
+            from superqode.sandbox.spawn import sandboxed_popen
+            from superqode.tools.env_policy import is_secret_name
+
+            command = str(params.get("command") or "")
+            args = [str(arg) for arg in params.get("args") or []]
+            env_vars = params.get("env") or []
+
+            def refuse(message: str) -> tuple[dict, bool]:
+                self._call_ui(self._show_thinking_line, f"⚠️ Terminal error: {message}", log)
+                return {"error": message}, True
+
+            # The peer agent chooses the directory: keep it inside the project.
+            project_dir = Path(os.getcwd()).resolve()
+            try:
+                cwd = (project_dir / str(params.get("cwd") or ".")).resolve()
+            except (OSError, ValueError) as e:
+                return refuse(f"Invalid terminal cwd: {e}")
+            if not cwd.is_relative_to(project_dir) or not cwd.is_dir():
+                return refuse(f"Terminal cwd must be a directory inside the project: {cwd}")
+            if not command.strip():
+                return refuse("Terminal command is empty")
+
+            # ``command`` plus ``args`` is an argv and never reaches a shell. A
+            # lone ``command`` that is not itself a program is a shell line,
+            # which is how agents send one when they pass no ``args``.
+            spawn_target: list[str] | str
+            if args or shutil.which(command) or os.path.isfile(command):
+                spawn_target = [command, *args]
+                full_command = shlex.join(spawn_target)
+            else:
+                spawn_target = full_command = command
+
+            # The base environment is secret-filtered by the spawn helper. The
+            # agent may add plain variables, but not credential-named ones.
+            extra_env: dict[str, str] = {}
+            dropped_env: list[str] = []
+            for var in env_vars:
+                if not isinstance(var, dict) or not var.get("name"):
+                    continue
+                name = str(var["name"])
+                if is_secret_name(name):
+                    dropped_env.append(name)
+                else:
+                    extra_env[name] = str(var.get("value", ""))
+            if dropped_env:
+                self._call_ui(
+                    self._show_thinking_line,
+                    f"⚠️ Terminal env not passed (secret-like names): {', '.join(dropped_env)}",
+                    log,
+                )
 
             terminal_counter_ref[0] += 1
             terminal_id = f"terminal-{terminal_counter_ref[0]}"
 
-            # Build full command
-            if args:
-                full_command = f"{command} {' '.join(args)}"
-            else:
-                full_command = command
-
-            # Build environment
-            term_env = os.environ.copy()
-            for var in env_vars:
-                if isinstance(var, dict):
-                    term_env[var.get("name", "")] = var.get("value", "")
-
             self._call_ui(self._show_thinking_line, f"🖥️ Running: {full_command}", log)
 
+            master_fd = None
             try:
-                master_fd = None
                 use_pty = pty_supported()
                 if use_pty:
                     # Imported here rather than at module scope: pty is POSIX-only
@@ -3874,28 +3949,28 @@ class SlashCommandMixin:
                     except AttributeError:
                         pass
                     try:
-                        term_process = subprocess.Popen(
-                            full_command,
-                            shell=True,
+                        term_process = sandboxed_popen(
+                            spawn_target,
+                            cwd,
                             stdin=slave_fd,
                             stdout=slave_fd,
                             stderr=slave_fd,
-                            cwd=cwd,
-                            env=term_env,
+                            extra_env=extra_env,
+                            workspace=os.getcwd(),
                             close_fds=True,
                             start_new_session=True,
                         )
                     finally:
                         os.close(slave_fd)
                 else:
-                    term_process = subprocess.Popen(
-                        full_command,
-                        shell=True,
+                    term_process = sandboxed_popen(
+                        spawn_target,
+                        cwd,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         stdin=subprocess.PIPE,
-                        cwd=cwd,
-                        env=term_env,
+                        extra_env=extra_env,
+                        workspace=os.getcwd(),
                         text=True,
                         start_new_session=(os.name != "nt"),
                     )
@@ -3914,8 +3989,14 @@ class SlashCommandMixin:
 
                 return {"terminalId": terminal_id}, True
             except Exception as e:
-                self._call_ui(self._show_thinking_line, f"⚠️ Terminal error: {e}", log)
-                return {"terminalId": terminal_id}, True
+                if master_fd is not None and terminal_id not in terminals:
+                    try:
+                        os.close(master_fd)
+                    except OSError:
+                        pass
+                # Nothing ran. For SandboxUnavailable the message tells the user
+                # how to opt out; there is no unconfined fallback.
+                return refuse(str(e))
 
         elif method == "terminal/output":
             terminal_id = params.get("terminalId", "")

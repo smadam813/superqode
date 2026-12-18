@@ -59,7 +59,7 @@ All edit paths share the same post-edit verification: fast per-file diagnostics 
 
 ## Shell
 
-**`bash`** runs one-shot commands. Output beyond the model-sized cap is spilled to disk in full and replaced with a head+tail preview plus the spill path (nothing is ever lost to truncation). `run_in_background: true` starts the command as a persistent session and returns its `session_id` immediately. Commands pass through the [exec policy and env policy](policies.md) before running, and through the OS sandbox (Seatbelt/bwrap) when one is active.
+**`bash`** runs one-shot commands. Output beyond the model-sized cap is spilled to disk in full and replaced with a head+tail preview plus the spill path (nothing is ever lost to truncation). `run_in_background: true` starts the command as a persistent session and returns its `session_id` immediately. Commands pass through the [exec policy and env policy](policies.md) before running, and run inside the [OS sandbox](safety-permissions.md#os-sandbox) (Seatbelt/bwrap), which is on by default. Inside it, credential locations and the SSH agent are unreachable, repository Git `config` and `hooks` are read-only, and on Linux a job a command leaves in the background ends with that command; use `run_in_background` or `shell_session` instead.
 
 **`shell_session`** drives persistent interactive processes: REPLs, dev servers, debuggers, anything that prompts on stdin. PTY-backed on POSIX.
 
@@ -75,7 +75,7 @@ Each call waits up to `yield_ms` (default 1500) and returns early once output se
 
 ## Search
 
-`grep` and `glob` spawn ripgrep directly with structured `--json` output, report truncation honestly, and fan out across every repo registered with `:workspace add`. `code_search` finds symbols (definitions/references); `repo_search` is the cross-repo entry point. `local_code_search` provides one offline broker for path, content, and symbol search across the active repository or all registered repositories. All are read-only, so multiple searches in one turn can run concurrently.
+`grep` and `glob` spawn ripgrep directly with structured `--json` output, report truncation honestly, and fan out across every repo registered with `:workspace add`. `code_search` finds symbols (definitions/references); with `kind="reference"` the query is matched as a literal whole word, not as a regular expression; `repo_search` is the cross-repo entry point. `local_code_search` provides one offline broker for path, content, and symbol search across the active repository or all registered repositories. All are read-only, so multiple searches in one turn can run concurrently.
 
 `semantic_search` adds meaning-based lookup: it matches code by intent ("where is the conversation history compacted") rather than by exact text or symbol name. It is optional and appears only when the `cocoindex-code` integration is installed. See [Semantic Code Search](semantic-search.md).
 

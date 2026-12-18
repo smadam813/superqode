@@ -52,7 +52,7 @@ flowchart TD
 - **Cancellation:** `AbortSignal` polled every 50ms across network requests and subprocesses.
 
 ### Permission & Sandbox Model
-- **Strict Host-Only Contract (`src/superqode/harness/backends/codegem.py`):** Runs with host process permissions (`sandbox: none`, `approval_profile: none`). Rejects specs requesting unsupported sandbox/approval profiles, enforces coarse `allow_read`/`allow_write`/`allow_shell` flags via `PermissionError`, and wraps all 6 tools with `guard_pipy_tools` for active contextual policy governance.
+- **Local Execution, No Approvals (`src/superqode/harness/backends/codegem.py`):** Runs locally with no approval prompts (`sandbox: none`, `approval_profile: none`). Tool processes start through `superqode.sandbox.spawn` and file tools use the shared path checks, so the default `workspace-write` [OS sandbox](../advanced/safety-permissions.md#os-sandbox) applies; `sandbox: none` selects local execution and does not disable it. Rejects specs requesting unsupported sandbox/approval profiles, enforces coarse `allow_read`/`allow_write`/`allow_shell` flags via `PermissionError`, and wraps all 6 tools with `guard_pipy_tools` for active contextual policy governance.
 
 ---
 

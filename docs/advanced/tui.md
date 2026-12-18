@@ -870,18 +870,29 @@ you can mix providers in one comparison.
 
 ## Command Sandbox
 
-`:sandbox` shows the active local command sandbox (mode, backend, and whether it
-is currently confining commands). Switch modes for the session with
-`:sandbox <mode>`:
+The command sandbox is on by default in `workspace-write` mode. `:sandbox` shows
+the active local command sandbox (mode, backend, and whether it is currently
+confining commands). Switch modes for the session with `:sandbox <mode>`:
 
 ```text
-:sandbox                   # show status
-:sandbox workspace-write   # confine writes to the workspace
-:sandbox read-only         # no writes outside temp, no network
-:sandbox off               # disable
+:sandbox                      # show status
+:sandbox workspace-write      # default: confine writes to the workspace, temp and package caches
+:sandbox read-only            # no writes outside temp, no network
+:sandbox danger-full-access   # no sandbox (alias: off)
 ```
 
-See [Safety & Permissions](safety-permissions.md) for what each mode enforces.
+A `:sandbox <mode>` choice overrides `SUPERQODE_SANDBOX` and `~/.superqode.yaml`
+for the session and is passed to child `superqode` processes. A project's
+`superqode.yaml` or a governance bundle can still require a stricter mode; the
+TUI then reports that the mode stays as it is. When no sandbox backend is
+available, commands are refused until you choose `danger-full-access`.
+
+The sandbox applies to SuperQode's own tools, MCP stdio servers and peer agents
+started through the ACP client. A vendor agent CLI connected another way runs
+under its own controls. `!` commands you type yourself are not sandboxed.
+
+See [Safety & Permissions](safety-permissions.md#os-sandbox) for what each mode enforces and
+[what the sandbox does not cover](safety-permissions.md#what-the-sandbox-does-not-cover).
 
 ## Tool Activity Display
 

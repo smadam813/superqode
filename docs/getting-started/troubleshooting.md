@@ -267,6 +267,60 @@ execution_policy:
     - uv run pytest
 ```
 
+### "No OS sandbox is available on this host"
+
+The OS sandbox is on by default and SuperQode refuses to run model-issued
+commands when the host cannot provide one. It does not run them unconfined.
+
+- **Linux:** install Bubblewrap (`bwrap`) and enable unprivileged user namespaces, then run `superqode sandbox doctor local-os`.
+- **Linux containers and CI:** `bwrap` can be installed and still unable to create a sandbox, because the container does not allow user namespaces. SuperQode probes this once and reports no backend. Use a runner that allows unprivileged user namespaces, or set `SUPERQODE_SANDBOX=danger-full-access` and rely on the container as the boundary.
+- **Windows:** there is no sandbox backend. Run SuperQode inside WSL, or choose to run without isolation.
+- **To run without isolation:** start with `--sandbox danger-full-access`, use `:sandbox danger-full-access` in the TUI, or set `SUPERQODE_SANDBOX=danger-full-access`.
+
+### A command cannot read a file or write outside the project
+
+In the default `workspace-write` mode, commands and file tools write only to the
+workspace, temporary directories and package caches, and cannot read credential
+locations such as `~/.ssh`, `~/.aws`, `~/.config/gh` and the macOS keychain.
+There are three fixes. Choose the narrowest one that works:
+
+- add a directory under `sandbox.allow_write` in `~/.superqode.yaml`
+- run the step yourself in your own terminal
+- start that one session with `--sandbox danger-full-access`
+
+```yaml
+# ~/.superqode.yaml
+sandbox:
+  allow_write:
+    - ~/.gradle
+    - ~/.android
+    - ~/Library/Developer
+```
+
+| What fails | Why | Fix |
+| --- | --- | --- |
+| Gradle, Android and Xcode builds | They write to `~/.gradle`, `~/.android` and `~/Library/Developer` | Add those directories to `sandbox.allow_write` |
+| `cargo install`, `rustup`, `uv tool install`, a `pnpm` store, Homebrew | They write to `~/.cargo/bin`, `~/.rustup`, `~/.local`, the pnpm store or the Homebrew prefix | Run the install yourself, or add the directory to `sandbox.allow_write` |
+| `git config`, `git remote add`, `git push -u` | Repository `config` and `hooks` are protected from sandboxed work | Run it yourself |
+| `git config --global` | `~/.gitconfig` is outside the writable roots | Run it yourself |
+| `git init` in the project root | Sandboxed work cannot create the workspace's `.git` | Run `git init` yourself before the session. `git init` in a subdirectory works |
+| `git worktree add ../x` | The target is outside the workspace | Run it yourself, or add the parent directory to `sandbox.allow_write` |
+| Git over SSH | `~/.ssh` is denied and the SSH agent is withheld | Use an HTTPS remote, run the push yourself, or set `SUPERQODE_SHELL_ENV_ALLOW=SSH_AUTH_SOCK` |
+| Signed commits | `~/.gnupg` and `~/.ssh` are denied | Commit yourself, or use `--sandbox danger-full-access` for that session |
+| `aws`, `gcloud`, `kubectl`, `gh` say they are not logged in | Their login files are denied and their token variables are filtered | Run the step yourself, pass one named variable with `SUPERQODE_SHELL_ENV_ALLOW`, or use `--sandbox danger-full-access` for that session |
+| `security` and keychain-backed logins on macOS | Keychain services are blocked | Run the step yourself |
+| `open` and `launchctl` on macOS | Sandboxed commands cannot start other applications | Run it yourself |
+| A language server cannot download dependencies | Language servers run without network access | Run the download yourself once |
+| A command does not see an API key from your environment | Secret-named variables are filtered | List the name in `SUPERQODE_SHELL_ENV_ALLOW` |
+| A background process disappears on Linux | Background jobs end with the command that started them | Use the shell tool's background mode or a persistent shell session |
+| An MCP server from a project file has no token | `${VAR}` for a secret-named variable is withheld from project configuration | Declare the server in `~/.superqode/mcp.json`, or list the variable in `SUPERQODE_SHELL_ENV_ALLOW` |
+| A peer ACP agent cannot sign in | It has no built-in profile, keeps its login elsewhere, or was started through a wrapper such as `npx` that does not identify it | Add `sandbox.acp.<id>` entries in `~/.superqode.yaml`. For a wrapper launch, also set `sandbox.acp.<id>.command` to the exact launch command |
+
+A wide `allow_write` entry weakens the sandbox. See
+[Safety and Permissions](../advanced/safety-permissions.md#common-failures-and-fixes)
+for the full rules and
+[what the sandbox does not cover](../advanced/safety-permissions.md#what-the-sandbox-does-not-cover).
+
 ### A tool call is waiting for approval
 
 In the TUI:

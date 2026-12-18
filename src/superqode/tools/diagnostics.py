@@ -14,10 +14,12 @@ Features:
 import ast
 import asyncio
 import shutil
-import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from enum import Enum
+
+from superqode.sandbox.policy import SandboxUnavailable, SandboxViolation, confine_read
+from superqode.sandbox.spawn import sandboxed_exec
 
 from .base import Tool, ToolResult, ToolContext
 
@@ -157,6 +159,11 @@ class DiagnosticsTool(Tool):
         if not target_path.is_absolute():
             target_path = ctx.working_directory / target_path
 
+        try:
+            confine_read(target_path, ctx.working_directory)
+        except SandboxViolation as e:
+            return ToolResult(success=False, output="", error=str(e))
+
         if not target_path.exists():
             return ToolResult(success=False, output="", error=f"Path not found: {path}")
 
@@ -181,6 +188,9 @@ class DiagnosticsTool(Tool):
                 # Directory - find files and check them
                 return await self._check_directory(target_path, ctx, severity, specific_linter)
 
+        except SandboxUnavailable as e:
+            # No OS sandbox: the linter was not run. Never run it unconfined.
+            return ToolResult(success=False, output="", error=str(e))
         except Exception as e:
             return ToolResult(success=False, output="", error=f"Diagnostics error: {str(e)}")
 
@@ -279,11 +289,11 @@ class DiagnosticsTool(Tool):
             cmd = cmd_template + [str(path)]
 
             try:
-                process = await asyncio.create_subprocess_exec(
-                    *cmd,
+                process = await sandboxed_exec(
+                    cmd,
+                    ctx.working_directory,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                    cwd=str(ctx.working_directory),
                 )
 
                 stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
@@ -311,6 +321,8 @@ class DiagnosticsTool(Tool):
                     metadata={"linter": linter_name, "count": issue_count},
                 )
 
+            except SandboxUnavailable:
+                raise
             except asyncio.TimeoutError:
                 continue
             except Exception:

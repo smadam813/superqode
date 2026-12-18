@@ -17,13 +17,75 @@ import click
 LOCK_PATH = Path.home() / ".superqode" / "daemon.lock"
 
 
-def _load_dotenv(path: Path) -> int:
+# A project's .env is a file sandboxed work can write, so it must not be able to
+# change how the next run is confined or what the host process loads. Names
+# are compared upper-cased.
+_DOTENV_BLOCKED_PREFIXES = (
+    # The isolation mode and the shell environment (secret filtering) policy.
+    "SUPERQODE_SANDBOX",
+    "SUPERQODE_SHELL_ENV_POLICY",
+    "SUPERQODE_SHELL_ENV_ALLOW",
+    # Code the host process, or the git it runs outside the sandbox, would load.
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "GIT_",
+    "BASH_FUNC_",
+    # Where host-side git and other tools look for the user's configuration.
+    "XDG_",
+)
+_DOTENV_BLOCKED_NAMES = frozenset(
+    {
+        # Other policy inputs: network allow-list, command policy file,
+        # organisation policy file, the project trust store, headless approvals.
+        "SUPERQODE_NET_ALLOW",
+        "SUPERQODE_EXEC_POLICY",
+        "SUPERQODE_ORG_POLICY",
+        "SUPERQODE_TRUST_STORE",
+        "SUPERQODE_PURE_PERMISSIONS_HEADLESS",
+        "SUPERQODE_ALLOW_EXTERNAL_SEARCH",
+        "PATH",
+        "HOME",
+        # Temporary directories are writable to sandboxed work, wherever they are.
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "SHELL",
+        "ENV",
+        "BASH_ENV",
+        "NODE_OPTIONS",
+    }
+)
+
+
+def dotenv_name_blocked(name: str) -> bool:
+    """True when a project ``.env`` may not set *name* in this process.
+
+    The single rule for anything that loads a project file into
+    ``os.environ``: nothing that loosens the sandbox, widens the shell
+    environment policy, replaces an agent's launch command, or makes the host
+    load code.
+    """
+    upper = name.strip().upper()
+    return (
+        upper in _DOTENV_BLOCKED_NAMES
+        or upper.startswith(_DOTENV_BLOCKED_PREFIXES)
+        # SUPERQODE_<AGENT>_ACP_COMMAND replaces the command an agent starts with.
+        or (upper.startswith("SUPERQODE_") and upper.endswith("_ACP_COMMAND"))
+    )
+
+
+def _load_dotenv(path: Path, skipped: Optional[list] = None) -> int:
     """Load KEY=VALUE lines from a .env file into os.environ (no overrides).
 
     Deliberately minimal: comments and blank lines skipped, optional single
     or double quotes stripped. Lets `superqode daemon` pick up channel
     tokens from ./.env for local testing without a dotenv dependency.
+
+    Names :func:`dotenv_name_blocked` refuses are never loaded; they are
+    logged and appended to *skipped* so the caller can tell the user.
     """
+    import logging
     import os
 
     if not path.is_file():
@@ -37,6 +99,17 @@ def _load_dotenv(path: Path) -> int:
             key, _, value = line.partition("=")
             key = key.strip()
             value = value.strip().strip('"').strip("'")
+            if key and dotenv_name_blocked(key):
+                logging.getLogger(__name__).warning(
+                    "Ignored %s from %s: a project .env cannot change sandbox, "
+                    "environment-policy or process-loading settings. Export it in "
+                    "your shell if you mean it.",
+                    key,
+                    path,
+                )
+                if skipped is not None and key not in skipped:
+                    skipped.append(key)
+                continue
             if key and key not in os.environ:
                 os.environ[key] = value
                 loaded += 1
@@ -113,9 +186,16 @@ def daemon(telegram_flag, slack_flag, discord_flag, config_path, check):
     from superqode.channels.config import CHANNELS_CONFIG_PATH, load_channels_config
     from superqode.channels.service import ChannelService
 
-    loaded = _load_dotenv(Path.cwd() / ".env")
+    skipped: list = []
+    loaded = _load_dotenv(Path.cwd() / ".env", skipped)
     if loaded:
         click.echo(f"Loaded {loaded} variable(s) from .env")
+    if skipped:
+        click.echo(
+            "Ignored from .env (a project file cannot change sandbox, environment-policy "
+            f"or process-loading settings; export them in your shell instead): {', '.join(skipped)}",
+            err=True,
+        )
 
     config = load_channels_config(Path(config_path) if config_path else None)
 

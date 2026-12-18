@@ -52,10 +52,11 @@ def test_tau_source_is_untouched():
 
 
 def test_pipy_never_imports_the_policy_stack():
+    # superqode.sandbox is allowed: the OS sandbox is the default for every
+    # process a model can start, PiPy's included. Approvals stay out.
     forbidden = {
         "superqode.approval",
         "superqode.permissions",
-        "superqode.sandbox",
         "superqode.tools",
         "superqode.agent",
         "superqode.app",
@@ -87,7 +88,8 @@ def test_the_template_declares_the_posture_it_has():
     assert spec.execution_policy.approval_profile == "none"
     assert spec.execution_policy.sandbox == "none"
     assert spec.metadata["pure_permissions"] is True
-    assert "Pure host permissions" in spec.metadata["selection_warning"]
+    assert "No approval prompts" in spec.metadata["selection_warning"]
+    assert "OS sandbox still applies" in spec.metadata["selection_warning"]
 
 
 def test_the_adapter_declares_no_approvals():
@@ -111,7 +113,7 @@ def test_the_backend_declares_no_approvals_or_sandbox():
 def test_the_harness_is_documented():
     doc = (ROOT / "docs" / "advanced" / "pipy.md").read_text(encoding="utf-8")
 
-    assert "Pure host permissions" in doc
+    assert "No approvals" in doc and "OS sandbox" in doc
     assert "SUPERQODE_PIPY_SESSION_DIR" in doc
     assert "core" in doc, "the escape hatch must be documented"
     assert "MIT" in doc, "attribution must be documented"

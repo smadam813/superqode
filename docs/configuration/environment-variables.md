@@ -54,9 +54,9 @@ Every `SUPERQODE_*` variable in one place. Most behavior is configurable per-har
 | Variable | Values | Default | Effect |
 |---|---|---|---|
 | `SUPERQODE_EXEC_POLICY` | path | unset | Explicit exec-policy YAML, prepended to project (`.superqode/execpolicy.yaml`) and user (`~/.superqode/execpolicy.yaml`) rules. |
-| `SUPERQODE_SHELL_ENV_POLICY` | `inherit`/`filter-secrets` | `inherit` | Strip secret-looking env vars (`*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, ...) from spawned shell commands. |
-| `SUPERQODE_SHELL_ENV_ALLOW` | names (`,`-sep) | unset | Exceptions kept when filtering secrets. |
-| `SUPERQODE_SANDBOX` | mode | off | OS sandbox for shell commands (macOS Seatbelt / Linux bwrap). |
+| `SUPERQODE_SHELL_ENV_POLICY` | `filter-secrets`/`inherit` | `filter-secrets` | Remove secret-named variables from model-run commands: names containing `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `AUTH`, or `KEY` as a whole word. `SSH_AUTH_SOCK` is removed; `GIT_AUTHOR_*` and `TOKENIZERS_PARALLELISM` are kept. Names that do not match, such as `DATABASE_URL` or `GH_PAT`, pass through. `inherit` opts out and passes the full environment. See [Shell environment](../advanced/safety-permissions.md#shell-environment). |
+| `SUPERQODE_SHELL_ENV_ALLOW` | names (`,`-sep) | unset | Exact names kept when filtering secrets. `SUPERQODE_SHELL_ENV_ALLOW=SSH_AUTH_SOCK` lets sandboxed commands reach your SSH agent. Names listed here are also available to `${VAR}` references in project-level MCP configuration. |
+| `SUPERQODE_SANDBOX` | `workspace-write`/`read-only`/`danger-full-access` (alias `off`) | `workspace-write` | OS sandbox mode for model-run commands and tools (macOS Seatbelt / Linux bwrap). Overridden by `--sandbox <mode>` and `:sandbox <mode>`, which also set this variable for child `superqode` processes. Commands are refused when the mode needs a backend the host lacks. See [Safety & Permissions](../advanced/safety-permissions.md#os-sandbox). |
 | `SUPERQODE_ORG_POLICY` | path | unset | Load the organization-level contextual policy applied before project and harness policy. |
 | `SUPERQODE_NET_STRICT` | `0`/`1` | off | Restrict network tools to the configured destination allowlist. |
 | `SUPERQODE_NET_ALLOW` | domains (`,`-sep) | unset | Add domains to the default network destination allowlist. |
@@ -119,7 +119,7 @@ Every `SUPERQODE_*` variable in one place. Most behavior is configurable per-har
 | `SUPERQODE_CODEGEM_API_HOME` | path | `~/.superqode/codegem-api` | Managed installation and state directory for CodeGem's Gemini API CLI helper (`gemini-api` binaries, jobs, and artifacts). |
 | `SUPERQODE_CODEGEM_API_CONTEXT` | JSON string | unset | Internal runtime context passed by CodeGem to `superqode-codegem-api` for credential and workspace resolution. |
 | `SUPERQODE_OSC7501` | `0`/`1` | `1` (on TTY) | Emit OSC 7501 terminal status sequences for outer terminals when agent panes change state (`needs_attention`, `running`, `done`, `error`). Set to `0` to disable. |
-| `SUPERQODE_PURE_PERMISSIONS_HEADLESS` | `1` to allow | unset | Allow a harness with no approvals or sandbox, such as PiPy, to run headless. Unattended runs have no reviewer, so this must be set deliberately. |
+| `SUPERQODE_PURE_PERMISSIONS_HEADLESS` | `1` to allow | unset | Allow a harness with no approval prompts, such as PiPy, to run headless. The OS sandbox still applies to its tools. Unattended runs have no reviewer, so this must be set deliberately. |
 | `SUPERQODE_NONINTERACTIVE` | `0`/`1` | unset | Marks the process as non-interactive. Accepts `1`, `true`, `yes` or `on`. SuperQode sets it itself for headless runs (a prompt, `--print` or JSON output) and for Mac app background jobs such as evaluations, checks and tuning. When set, the Alibaba Token Plan route refuses to start, because Token Plan is for interactive coding only. |
 | `SUPERQODE_CONNECT` | profile name | unset | Auto-connect a connection profile when the TUI starts (set by `--connect`). |
 | `SUPERQODE_CONNECT_MENU` | `v1`/`v2` | `v1` | Connect existing-harness layout. `v1` keeps Other harnesses; `v2` shows Open (and Closed once that list is non-empty). Overrides `connect_menu` in `~/.superqode/config.json`. |

@@ -553,10 +553,12 @@ def test_tool_schemas_are_json_serialisable():
 
 
 def test_no_pipy_module_imports_superqode_policy():
-    """Nothing in superqode.pipy may reach for the approval or sandbox stack.
+    """Nothing in superqode.pipy may reach for the approval stack.
 
-    Checked against real imports rather than the file text, so a docstring
-    explaining the policy does not trip the guard.
+    The isolation policy (superqode.sandbox) is the exception: every process a
+    model can start is sandboxed by default, PiPy's included. Checked against
+    real imports rather than the file text, so a docstring explaining the
+    policy does not trip the guard.
     """
     import ast
     import pathlib
@@ -565,7 +567,6 @@ def test_no_pipy_module_imports_superqode_policy():
     forbidden_roots = {
         "superqode.approval",
         "superqode.permissions",
-        "superqode.sandbox",
         "superqode.tools",
         "superqode.agent",
         "textual",
@@ -606,7 +607,14 @@ async def test_bash_abort_reaps_children_after_shell_exit(tmp_path, close_output
     )
     await asyncio.sleep(0.2)
     controller.abort()
-    with pytest.raises(RuntimeError, match="aborted"):
+    from superqode.sandbox import local_sandbox
+
+    if local_sandbox._backend_for_platform() == "bwrap" and not close_output:
+        # bwrap tears down its PID namespace when the shell exits, so the
+        # backgrounded child is already gone and the command has returned.
         await asyncio.wait_for(running, timeout=2)
+    else:
+        with pytest.raises(RuntimeError, match="aborted"):
+            await asyncio.wait_for(running, timeout=2)
     await asyncio.sleep(0.8)
     assert not marker.exists(), "A descendant survived Stop"

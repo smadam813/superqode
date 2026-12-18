@@ -225,7 +225,7 @@ SuperQode also accepts `mcpServers` for compatibility with common MCP config for
 | --- | --- |
 | `SUPERQODE_PROVIDER` | Default provider for headless runs |
 | `SUPERQODE_MODEL` | Default model for headless runs |
-| `SUPERQODE_SANDBOX` | Local command sandbox mode |
+| `SUPERQODE_SANDBOX` | Local command sandbox mode: `workspace-write` (default), `read-only` or `danger-full-access` |
 | `SUPERQODE_SEARCH_ROOTS` | Extra read-only search roots outside the workspace |
 | `SUPERQODE_DS4_WARMUP` | Set `0` or `false` to skip DS4 warm-up |
 | `OPENAI_API_KEY` | OpenAI API key |

@@ -704,6 +704,7 @@ class SuperQodeApp(
 
         for error in theme_errors():
             self.notify(error[:300], title="Theme file", severity="warning", markup=False)
+        self._notify_sandbox_state()
         self.set_interval(1, self._refresh_supervision_bar)
         self.set_interval(3, self._refresh_work_supervision_cache)
         self.run_worker(self._refresh_work_supervision_cache())
@@ -746,6 +747,25 @@ class SuperQodeApp(
             )
         if not self._startup_resume and os.getenv("SUPERQODE_CONNECT", "").strip():
             self.set_timer(1.0, self._run_startup_connect)
+
+    def _notify_sandbox_state(self) -> None:
+        """Say once at startup when agent commands are refused or unconfined."""
+        try:
+            from superqode.sandbox.local_sandbox import sandbox_status
+
+            status = sandbox_status()
+        except Exception:
+            return
+        if status["blocked"]:
+            self.notify(status["help"], title="Sandbox unavailable", severity="error", markup=False)
+        elif not status["active"]:
+            self.notify(
+                f"Sandbox is off ({status['mode']}): agent commands run without isolation. "
+                "Use :sandbox workspace-write to confine them.",
+                title="Sandbox off",
+                severity="warning",
+                markup=False,
+            )
 
     def _run_startup_session(self) -> None:
         from superqode.app.herdr import sync

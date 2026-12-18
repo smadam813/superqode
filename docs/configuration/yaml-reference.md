@@ -60,6 +60,7 @@ mcp_servers: {}
 | `model_aliases` | object | No | `{}` | Short aliases for model references |
 | `mcp_servers` | object | No | `{}` | MCP server definitions |
 | `mcpServers` | object | No | `{}` | Compatibility spelling for MCP server definitions |
+| `sandbox` | object or string | No | `workspace-write` | OS sandbox policy: `mode`, `deny_read`, `allow_write`, `network.allow`, `acp`. See [`sandbox`](#sandbox) |
 | `legacy` | object | No | `{}` | Compatibility bucket for old config data |
 
 ---
@@ -294,6 +295,52 @@ mcp_servers:
 | `url` | string | `null` | HTTP or SSE endpoint |
 | `headers` | object | `{}` | HTTP headers |
 | `timeout` | number | `30.0` | Request timeout in seconds |
+
+---
+
+## `sandbox`
+
+The OS sandbox policy for commands and tools that a model starts. The full
+policy is read from `~/.superqode.yaml`. A project's `./superqode.yaml` can only
+tighten `mode` and add `deny_read` paths; its `allow_write`, `network.allow` and
+`acp` entries are ignored.
+
+```yaml
+sandbox:
+  mode: workspace-write        # workspace-write | read-only | danger-full-access
+  deny_read:
+    - ~/.npmrc
+  allow_write:
+    - ~/Developer/shared-build-cache
+  network:
+    allow:
+      - registry.npmjs.org
+  acp:
+    my-agent:
+      command: "npx -y my-agent acp"
+      allow_read: [~/.my-agent/auth.json]
+      allow_write: [~/.my-agent]
+      env: [MY_AGENT_API_KEY]
+```
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `mode` | string | `workspace-write` | `workspace-write`, `read-only`, or `danger-full-access` (alias `off`). `--sandbox`, `:sandbox` and `SUPERQODE_SANDBOX` take precedence |
+| `deny_read` | array | `[]` | Paths added to the built-in credential deny-list |
+| `allow_write` | array | `[]` | Extra writable directories in `workspace-write` (user config only). On Linux the directory must already exist. Does not override the paths that are never writable |
+| `network.allow` | array | `[]` | Hosts for the egress allow-list (user config only). Recorded in this release; enforcement is planned |
+| `acp.<id>.command` | string or array | unset | Exact launch command lines bound to this id (user config only). Needed only for a wrapper launch such as `npx`, which is otherwise unidentified and gets no allowance |
+| `acp.<id>.allow_read` | array | `[]` | Credential deny-list entries a peer agent may read (user config only). An entry is lifted only when named exactly. Absolute or `~` paths |
+| `acp.<id>.allow_write` | array | `[]` | Extra writable paths for that peer agent (user config only). Absolute or `~` paths |
+| `acp.<id>.env` | array | `[]` | Variable names that peer agent keeps through the secret filter (user config only) |
+
+`sandbox: read-only` is shorthand for `sandbox: {mode: read-only}`.
+
+Sandboxed work can never write `~/.superqode.yaml`, `~/.superqode/superqode.yaml`,
+`~/.superqode/mcp.json` or `~/.superqode/agents`, whatever `allow_write` says. See
+[Safety and Permissions](../advanced/safety-permissions.md#os-sandbox) for the
+full rules and [Peer agents](../advanced/safety-permissions.md#peer-agents) for
+the built-in agent profiles.
 
 ---
 

@@ -16,8 +16,14 @@ from superqode.tools.shell_tools import BashTool
 # ----------------------------------------------------------- env policy
 
 
-def test_env_inherit_by_default(monkeypatch):
+def test_env_filters_secrets_by_default(monkeypatch):
     monkeypatch.delenv(POLICY_ENV, raising=False)
+    monkeypatch.setenv("EXAMPLE_API_KEY", "sk-secret")
+    assert "EXAMPLE_API_KEY" not in build_shell_env()
+
+
+def test_env_inherit_is_an_explicit_opt_out(monkeypatch):
+    monkeypatch.setenv(POLICY_ENV, "inherit")
     assert build_shell_env() is None  # callers inherit verbatim
 
 
@@ -31,6 +37,11 @@ def test_env_filter_secrets(monkeypatch):
         "AWS_SECRET_ACCESS_KEY": "k",
         "HOME": "/Users/x",
         "SSH_AUTH_SOCK": "/tmp/agent.sock",
+        "GIT_AUTHOR_NAME": "Dev",
+        "TOKENIZERS_PARALLELISM": "false",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.fsmonitor",
+        "GIT_CONFIG_VALUE_0": "false",
     }
     filtered = build_shell_env(base)
     assert filtered is not None
@@ -39,7 +50,11 @@ def test_env_filter_secrets(monkeypatch):
     assert "MY_TOKEN" not in filtered
     assert "DB_PASSWORD" not in filtered
     assert "AWS_SECRET_ACCESS_KEY" not in filtered
-    assert "SSH_AUTH_SOCK" in filtered  # always kept
+    # The agent behind this socket signs with every loaded key, so it is
+    # withheld unless the user lists it in SUPERQODE_SHELL_ENV_ALLOW.
+    assert "SSH_AUTH_SOCK" not in filtered
+    for name in ("GIT_AUTHOR_NAME", "TOKENIZERS_PARALLELISM", "GIT_CONFIG_KEY_0"):
+        assert name in filtered
 
 
 def test_env_allowlist(monkeypatch):

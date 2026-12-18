@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import fnmatch
 import json
-import os
 import re
 import subprocess
 import time
@@ -16,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from superqode.gauge.record import sha256_bytes, sha256_file
+from superqode.sandbox.spawn import SandboxUnavailable, sandboxed_run
 
 from .seal import verify_test_seal
 from .reporting import read_report
@@ -88,14 +88,12 @@ def _run_shell(
     timeout_s: int,
     extra_env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
-    env = os.environ.copy()
-    if extra_env:
-        env.update(extra_env)
-    proc = subprocess.run(
+    # Suite commands come from the project's verify.yaml: confine them to the
+    # project and keep credentials out of their environment.
+    proc = sandboxed_run(
         command,
-        shell=True,
-        cwd=str(cwd),
-        env=env,
+        cwd,
+        extra_env=extra_env,
         capture_output=True,
         text=True,
         timeout=timeout_s,
@@ -294,17 +292,21 @@ def run_api_checks(
     if suite.command.strip() and not suite.report_path:
         failures.append("API command requires report_path")
     if suite.command.strip() and suite.report_path:
-        rc, out, err = _run_shell(
-            suite.command,
-            root,
-            suite.timeout_s,
-            extra_env={
-                "BASE_URL": base_url,
-                "SUPERGAUGE_RESULT_PATH": str(root / suite.report_path),
-            },
-        )
+        try:
+            rc, out, err = _run_shell(
+                suite.command,
+                root,
+                suite.timeout_s,
+                extra_env={
+                    "BASE_URL": base_url,
+                    "SUPERGAUGE_RESULT_PATH": str(root / suite.report_path),
+                },
+            )
+        except SandboxUnavailable as exc:
+            rc, out, err = None, "", str(exc)
+            failures.append(f"API command was not run: {exc}")
         cmd_output = (out + "\n" + err).strip()
-        if rc != 0:
+        if rc:
             failures.append(f"API command exited {rc}")
         try:
             result = read_report(root / suite.report_path, started_ns=started_ns, layer="api")
@@ -371,10 +373,14 @@ def _run_reported_layer(
         details["platform"] = suite.platform
     if layer == "accessibility":
         details["scope"] = suite.scope
+    blocked = ""
     try:
         rc, out, err = _run_shell(suite.command, root, suite.timeout_s, extra_env=env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         rc, out, err = 1, "", str(exc)
+    except SandboxUnavailable as exc:
+        rc, out, err = 1, "", str(exc)
+        blocked = str(exc)
     log_path = artifact_dir / f"{layer}-{engine}.log"
     log_bytes = (out + "\n" + err).encode("utf-8")
     log_path.write_bytes(log_bytes)
@@ -391,6 +397,9 @@ def _run_reported_layer(
     except (ValueError, OSError, KeyError, TypeError) as exc:
         error = str(exc)
         details["evidence_error"] = error
+    if blocked:
+        # A report left by an earlier run is not evidence for this one.
+        error = details["evidence_error"] = blocked
     passed = rc == 0 and not error and all(details.get(z) == 0 for z in zeros)
     if layer in {"browser", "mobile"}:
         passed = passed and details.get(

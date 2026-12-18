@@ -7,7 +7,6 @@ import importlib.util
 import json
 import os
 import shutil
-import subprocess
 import threading
 from pathlib import Path
 from typing import Any, Protocol
@@ -597,8 +596,19 @@ def _run_cognee_cli(command: str, value: str) -> list[dict[str, Any]]:
     executable = shutil.which("cognee-cli")
     if not executable:
         raise RuntimeError("cognee-cli is not installed.")
-    completed = subprocess.run(
+    # ``value`` is model text. How cognee-cli parses ``--`` is not verified
+    # here, so a value that would be read as an option is refused outright.
+    if value.lstrip().startswith("-"):
+        raise ValueError(
+            "cognee-cli input cannot start with '-': it would be read as a command-line option."
+        )
+    from superqode.sandbox.spawn import sandboxed_run
+
+    # Raises SandboxUnavailable (a RuntimeError) when confinement is required
+    # and this host cannot provide it: the CLI is not run.
+    completed = sandboxed_run(
         [executable, command, value],
+        Path.cwd(),
         check=True,
         capture_output=True,
         text=True,

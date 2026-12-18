@@ -663,7 +663,9 @@ async def connect_to_agent(
 
         if not success:
             _console.print(f"[red]Failed to connect to {agent['name']}.[/red]")
-            detail = getattr(manager._primary, "last_startup_error", "")
+            detail = getattr(manager._primary, "last_startup_error", "") or getattr(
+                manager, "last_startup_error", ""
+            )
             if detail:
                 _console.print(detail, markup=False)
             return 1

@@ -49,8 +49,8 @@ def write_call(name: str = "b.txt") -> ToolCall:
 def test_pipy_carries_a_permissions_warning():
     items = {item.id: item for item in harness_picker_items(include_all=True)}
 
-    assert "Pure host permissions" in items["pipy"].warning
-    assert "no sandbox" in items["pipy"].warning
+    assert "No approval prompts" in items["pipy"].warning
+    assert "OS sandbox still applies" in items["pipy"].warning
 
 
 def test_harnesses_with_execution_caveats_carry_warnings():
@@ -88,8 +88,10 @@ def test_host_permission_harnesses_name_host_permissions():
     """The harnesses that run tools as the SuperQode process say so up front."""
     items = {item.id: item for item in harness_picker_items(include_all=True)}
 
-    for harness_id in ("pipy", "prime-agent-python", "rlm"):
+    for harness_id in ("prime-agent-python", "rlm"):
         assert "permissions" in items[harness_id].warning.lower()
+    # PiPy has no approvals, but its tools are confined by the OS sandbox.
+    assert "permissions" not in items["pipy"].warning.lower()
 
 
 def test_confined_rlm_kernels_name_their_boundary():

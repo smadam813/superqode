@@ -287,6 +287,9 @@ class GovernanceBundle:
     engine: ContextualPolicyEngine
     broker: CredentialBroker
     shell_env: str = "inherit"
+    # Minimum sandbox mode ("workspace-write" or "read-only"). A bundle can
+    # tighten the user's mode; it can never loosen it.
+    sandbox: str = ""
     network_strict: bool = False
     allowed_hosts: tuple[str, ...] = ()
     block_model_credentials: bool = True
@@ -297,6 +300,7 @@ class GovernanceBundle:
             "credentials": self.broker.to_public_dict(),
             "guardrails": {
                 "shell_env": self.shell_env,
+                "sandbox": self.sandbox,
                 "network_strict": self.network_strict,
                 "allowed_hosts": list(self.allowed_hosts),
                 "block_model_credentials": self.block_model_credentials,
@@ -405,6 +409,7 @@ def load_governance(
         shell_env=str(
             guardrails.get("shell_env") or ("filter-secrets" if secure_defaults else "inherit")
         ),
+        sandbox=str(guardrails.get("sandbox") or ""),
         network_strict=bool(guardrails.get("network_strict", secure_defaults)),
         allowed_hosts=_strings(guardrails.get("allowed_hosts") or ()),
         block_model_credentials=bool(guardrails.get("block_model_credentials", True)),

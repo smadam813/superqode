@@ -961,13 +961,16 @@ async def _run_checks_steps(
 
 
 def _run_checks_command(command: str, cwd: Path, timeout: int) -> dict[str, Any]:
+    from ..sandbox.spawn import SandboxUnavailable, sandboxed_run
+
     try:
         args = shlex.split(command)
         if not args:
             return {"status": "failed", "returncode": None, "stdout": "", "stderr": "empty command"}
-        completed = subprocess.run(
+        # Check steps come from the HarnessSpec, a project file: confine them.
+        completed = sandboxed_run(
             args,
-            cwd=cwd,
+            cwd,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -980,7 +983,7 @@ def _run_checks_command(command: str, cwd: Path, timeout: int) -> dict[str, Any]
             "stdout": _preview_text(exc.stdout or ""),
             "stderr": f"timed out after {timeout}s",
         }
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, SandboxUnavailable) as exc:
         return {
             "status": "failed",
             "returncode": None,

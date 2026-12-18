@@ -30,6 +30,16 @@ def prepare_command(argv, cwd):
     return operation(argv, cwd) if operation else argv
 
 
+def confines_commands():
+    """True when the host supplies its own command confinement.
+
+    The bash tool then spawns the host-prepared argv as given. The host has
+    already wrapped it in its sandbox, and a wrapped process cannot be wrapped
+    again. With no host the tool uses the default sandboxed spawn path.
+    """
+    return _OPERATIONS.get()[1] is not None
+
+
 def prepare_env(env):
     """Let the host filter a command environment; unchanged when no host is set."""
     operation = _OPERATIONS.get()[2]

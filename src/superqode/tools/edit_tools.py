@@ -355,6 +355,7 @@ class PatchTool(Tool):
             total_hunks = 0
             applied_hunks = 0
             file_diff_metadata: Dict[str, Dict[str, Any]] = {}
+            refusals: List[str] = []
 
             workspace = _get_workspace()
 
@@ -369,7 +370,11 @@ class PatchTool(Tool):
                         file_path_str, ctx.working_directory
                     )
                 except ValueError as e:
+                    # A refused path (outside the workspace, or denied by the
+                    # sandbox policy) fails the patch; its hunks count as unapplied.
                     results.append(f"✗ {file_path_str}: {str(e)}")
+                    refusals.append(str(e))
+                    total_hunks += len(hunks)
                     continue
 
                 # Read current content
@@ -449,7 +454,7 @@ class PatchTool(Tool):
                 results.append(f"{file_path_str}:")
                 results.extend(hunk_results)
 
-            success = applied_hunks == total_hunks
+            success = applied_hunks == total_hunks and not refusals
             output = "\n".join(results)
             output += f"\n\nApplied {applied_hunks}/{total_hunks} hunks"
 
@@ -459,7 +464,12 @@ class PatchTool(Tool):
             patch_result = ToolResult(
                 success=success,
                 output=output,
-                error=None if success else f"Failed to apply {total_hunks - applied_hunks} hunks",
+                error=None
+                if success
+                else (
+                    "\n".join(dict.fromkeys(refusals))
+                    or f"Failed to apply {total_hunks - applied_hunks} hunks"
+                ),
                 metadata={
                     "total_hunks": total_hunks,
                     "applied_hunks": applied_hunks,

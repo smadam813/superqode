@@ -28,6 +28,8 @@ import logging
 import glob
 import re
 
+from superqode.sandbox.spawn import sandboxed_exec
+
 logger = logging.getLogger(__name__)
 
 
@@ -315,9 +317,9 @@ class TestRunner:
         json_output_file.parent.mkdir(parents=True, exist_ok=True)
         cmd.extend(["--json-report", f"--json-report-file={json_output_file}"])
 
-        process = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(self.project_root),
+        process = await sandboxed_exec(
+            cmd,
+            self.project_root,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -392,9 +394,9 @@ class TestRunner:
         if self.fail_fast:
             cmd.append("--bail")
 
-        process = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(self.project_root),
+        process = await sandboxed_exec(
+            cmd,
+            self.project_root,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -464,9 +466,10 @@ class TestRunner:
             "./...",
         ]
 
-        process = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(package_dir),
+        process = await sandboxed_exec(
+            cmd,
+            package_dir,
+            workspace=self.project_root,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )

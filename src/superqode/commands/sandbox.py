@@ -40,6 +40,8 @@ def sandbox_doctor(backend, json_output):
             }
         except ValueError:
             status["capabilities"] = None
+        if name == "local-os":
+            status["policy"] = _local_policy_report()
         payload.append(status)
 
     if json_output:
@@ -49,6 +51,60 @@ def sandbox_doctor(backend, json_output):
     for item in payload:
         marker = "ready" if item["available"] else "missing"
         click.echo(f"{item['backend']}  {marker}  {item['detail']}")
+    for item in payload:
+        if item.get("policy"):
+            _echo_local_policy(item["policy"])
+
+
+def _local_policy_report() -> dict:
+    """The isolation policy the local OS sandbox applies to agent commands."""
+    from superqode.sandbox.local_sandbox import sandbox_status
+
+    status = sandbox_status()
+    if status["blocked"]:
+        state = "blocked"
+    elif status["active"]:
+        state = "confined"
+    else:
+        state = "unconfined"
+    report = {
+        "mode": status["mode"],
+        "source": status["source"],
+        "backend": status["backend"],
+        "state": state,
+        "active": status["active"],
+        "blocked": status["blocked"],
+        "deny_read": status["deny_read"],
+        "writable": status["writable"],
+        "allowed_hosts": status["allowed_hosts"],
+    }
+    if status["blocked"]:
+        report["help"] = status["help"]
+    return report
+
+
+def _echo_local_policy(policy: dict) -> None:
+    states = {
+        "confined": "confined (agent commands run inside the OS sandbox)",
+        "blocked": "blocked (agent commands are refused)",
+        "unconfined": "UNCONFINED (agent commands run with your full user access)",
+    }
+    click.echo("")
+    click.echo("Local OS sandbox policy")
+    click.echo(f"  mode:     {policy['mode']}")
+    click.echo(f"  source:   {policy['source']}")
+    click.echo(f"  backend:  {policy['backend']}")
+    click.echo(f"  state:    {states[policy['state']]}")
+    if policy.get("help"):
+        click.echo(f"  {policy['help']}")
+    click.echo(f"  denied credential paths ({len(policy['deny_read'])}):")
+    for path in policy["deny_read"]:
+        click.echo(f"    {path}")
+    click.echo(f"  writable roots ({len(policy['writable'])}):")
+    for path in policy["writable"]:
+        click.echo(f"    {path}")
+    if policy["allowed_hosts"]:
+        click.echo(f"  allowed hosts: {', '.join(policy['allowed_hosts'])}")
 
 
 @sandbox.command("run", context_settings={"ignore_unknown_options": True})

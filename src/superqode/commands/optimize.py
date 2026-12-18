@@ -202,7 +202,7 @@ def launch(harness: str, harness_args: tuple[str, ...]) -> None:
         arguments = launch_arguments(harness, harness_args)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
-    command = [sys.executable, "-m", "superqode.main", *arguments]
+    command = [sys.executable, "-P", "-m", "superqode.main", *arguments]
     raise SystemExit(subprocess.run(command, check=False).returncode)
 
 
