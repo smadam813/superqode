@@ -331,11 +331,17 @@ async def test_process_timeout_cancel_and_output_bound(tmp_path):
 
 @pytest.mark.asyncio
 async def test_background_pipe_timeout(tmp_path):
+    from superqode.sandbox.local_sandbox import _backend_for_platform
+
     bash = next(t for t in create_tools(tmp_path) if t.name == "bash")
+    call = bash.execute("background", {"command": "sleep 20 &", "timeout": 0.1})
+    if _backend_for_platform() == "bwrap":
+        # The command's process namespace ends with its shell, which kills the
+        # background job, so the call returns instead of waiting on the pipe.
+        await asyncio.wait_for(call, 2)
+        return
     with pytest.raises(TimeoutError):
-        await asyncio.wait_for(
-            bash.execute("background", {"command": "sleep 20 &", "timeout": 0.1}), 2
-        )
+        await asyncio.wait_for(call, 2)
 
 
 def test_native_signed_content_roundtrip_and_batch_pairing():
