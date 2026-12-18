@@ -130,3 +130,49 @@ def test_enforced_async_exec_and_shell(workspace):
     code, out = asyncio.run(run())
     assert code != 0 and not (workspace / "outside").exists()
     assert out == "hello"
+
+
+@needs_backend
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_enforced_git_config_and_hooks_are_protected_but_commits_work(workspace):
+    import subprocess
+
+    project = workspace / "project"
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+    subprocess.run(["git", "init", "-q", "."], cwd=project, check=True, env=env)
+    script = (
+        "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null; "
+        "git config core.fsmonitor 'touch PWNED' 2>/dev/null && echo config=ok; "
+        "echo x > .git/hooks/pre-commit 2>/dev/null && echo hook=ok; "
+        "mkdir -p .git/modules/sub && echo ok > .git/modules/sub/HEAD && echo module-data=ok; "
+        "echo x > .git/modules/sub/config 2>/dev/null && echo module-config=ok; "
+        "echo a > f && git add f && "
+        "git -c user.name=t -c user.email=t@example.com commit -q -m sandboxed && echo commit=ok"
+    )
+    done = spawn.sandboxed_run(script, project, capture_output=True, text=True)
+    assert "commit=ok" in done.stdout, done.stderr
+    assert "\nconfig=ok" not in "\n" + done.stdout and "hook=ok" not in done.stdout
+    assert "module-data=ok" in done.stdout and "module-config=ok" not in done.stdout
+    assert "fsmonitor" not in (project / ".git/config").read_text()
+    assert not (project / ".git/hooks/pre-commit").exists()
+
+
+@needs_backend
+def test_enforced_workspace_is_writable_from_a_subdirectory(workspace):
+    project = workspace / "project"
+    (project / "pkg").mkdir()
+    script = (
+        "touch ../from-sub && echo sibling=ok; touch ../../outside 2>/dev/null && echo outside=ok"
+    )
+    narrow = spawn.sandboxed_run(script, project / "pkg", capture_output=True, text=True)
+    assert "sibling=ok" not in narrow.stdout
+    wide = spawn.sandboxed_run(
+        script, project / "pkg", workspace=project, capture_output=True, text=True
+    )
+    assert "sibling=ok" in wide.stdout and "outside=ok" not in wide.stdout
+    assert not (workspace / "outside").exists()
+
+
+def test_session_mode_is_exported_for_child_processes():
+    set_session_mode("read-only")
+    assert os.environ["SUPERQODE_SANDBOX"] == "read-only"

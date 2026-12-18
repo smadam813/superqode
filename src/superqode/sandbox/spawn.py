@@ -17,6 +17,8 @@ Trusted-caller keywords, common to all helpers:
 ``extra_writable``  extra writable directories (a peer agent's state dir).
 ``allow_read``      paths exempt from the credential deny-list (that agent's
                     own login file).
+``workspace``       the writable project directory, when the process starts
+                    in a subdirectory of it. Defaults to ``cwd``.
 ``filter_env``      False keeps the caller's environment as given. Default
                     True applies the shell environment policy.
 """
@@ -43,6 +45,7 @@ def plan_spawn(
     allow_network: bool | None = None,
     extra_writable: Sequence[Path | str] = (),
     allow_read: Sequence[Path | str] = (),
+    workspace: Path | str | None = None,
 ) -> SandboxPlan:
     """Plan a spawn of *argv* in *cwd* under the isolation policy."""
     return build_sandboxed_argv(
@@ -52,6 +55,7 @@ def plan_spawn(
         allow_network=allow_network,
         extra_writable=tuple(extra_writable),
         allow_read=tuple(allow_read),
+        workspace=Path(workspace) if workspace is not None else None,
     )
 
 
@@ -96,7 +100,7 @@ def spawn_env(
 def _split(options: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     plan = {
         key: options.pop(key)
-        for key in ("mode", "allow_network", "extra_writable", "allow_read")
+        for key in ("mode", "allow_network", "extra_writable", "allow_read", "workspace")
         if key in options
     }
     env = {key: options.pop(key) for key in ("extra_env", "filter_env") if key in options}

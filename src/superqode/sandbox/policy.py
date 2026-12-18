@@ -122,6 +122,9 @@ def set_session_mode(mode: str | None) -> None:
             f"Unknown sandbox mode {mode!r}. Use one of: {', '.join(sorted(VALID_MODES))}"
         )
     _session.mode = normalized
+    # Child ``superqode`` processes (served runs, relaunches) resolve their
+    # own policy; the environment is how they learn the user's choice.
+    os.environ[MODE_ENV] = normalized
 
 
 def session_mode() -> str | None:
@@ -147,14 +150,33 @@ def _strings(value: Any) -> tuple[str, ...]:
     return ()
 
 
+_yaml_cache: dict[str, tuple[tuple[int, int], Mapping[str, Any]]] = {}
+
+
 def _load_yaml(path: Path) -> Mapping[str, Any]:
+    """Parse *path*, re-reading only when its size or mtime changes.
+
+    The policy is resolved on every tool call, so an edit to the user's config
+    takes effect at once without a YAML parse per call.
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        _yaml_cache.pop(str(path), None)
+        return {}
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    cached = _yaml_cache.get(str(path))
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
     try:
         import yaml
 
         with path.open("r", encoding="utf-8") as handle:
-            return _mapping(yaml.safe_load(handle))
+            data = _mapping(yaml.safe_load(handle))
     except Exception:
-        return {}
+        data = {}
+    _yaml_cache[str(path)] = (stamp, data)
+    return data
 
 
 def _sandbox_section(path: Path) -> Mapping[str, Any]:
@@ -245,13 +267,6 @@ def resolve_policy(cwd: Path | str | None = None) -> IsolationPolicy:
     if tightened != mode:
         mode, source = tightened, "governance"
 
-    # A workspace that itself lives inside a denied directory would be unusable.
-    try:
-        resolved_workspace = workspace.resolve()
-    except OSError:
-        resolved_workspace = workspace
-    deny = [path for path in deny if not _is_within(resolved_workspace, path)]
-
     return IsolationPolicy(
         mode=mode,
         deny_read=tuple(dict.fromkeys(deny)),
@@ -297,8 +312,74 @@ def writable_roots(cwd: Path | str, policy: IsolationPolicy | None = None) -> tu
         home = Path.home()
         roots += [home / name for name in DEFAULT_CACHE_ROOTS]
         roots += list(policy.allow_write)
+        # A linked worktree, or a workspace below the repository root, keeps
+        # its objects and refs outside the workspace. Commits need them.
+        roots += list(git_metadata(cwd).dirs)
     roots += list(temp_roots())
     return tuple(dict.fromkeys(roots))
+
+
+@dataclass(frozen=True)
+class GitMetadata:
+    """Git directories of the repository a workspace belongs to.
+
+    ``dirs`` are the repository's git directories (the worktree's own and the
+    shared one). ``protected`` are the files and directories inside them that
+    make git run commands: repository config (``core.fsmonitor``, filters,
+    ``core.sshCommand``...) and hooks. Sandboxed work may commit, but must not
+    change these, because SuperQode itself runs git on the host afterwards.
+    """
+
+    dirs: tuple[Path, ...] = ()
+    protected: tuple[Path, ...] = ()
+
+    def protects(self, target: Path) -> bool:
+        for path in self.protected:
+            if _is_within(target, path):
+                return True
+        for root in self.dirs:
+            modules = root / "modules"
+            if _is_within(target, modules):
+                parts = target.relative_to(modules).parts
+                if "hooks" in parts or (parts and parts[-1] in _GIT_CONFIG_NAMES):
+                    return True
+        return False
+
+
+_GIT_CONFIG_NAMES = ("config", "config.worktree")
+
+
+def git_metadata(cwd: Path | str) -> GitMetadata:
+    """Locate the git directories for the repository containing *cwd*."""
+    try:
+        start = Path(cwd).resolve()
+    except OSError:
+        return GitMetadata()
+    for directory in (start, *start.parents):
+        marker = directory / ".git"
+        if marker.is_dir():
+            dirs = [marker]
+        elif marker.is_file():
+            try:
+                text = marker.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                return GitMetadata()
+            if not text.startswith("gitdir:"):
+                return GitMetadata()
+            gitdir = Path(text[len("gitdir:") :].strip())
+            gitdir = _safe_resolve(gitdir if gitdir.is_absolute() else directory / gitdir)
+            dirs = [gitdir]
+            try:
+                common = Path((gitdir / "commondir").read_text(encoding="utf-8").strip())
+                dirs.append(_safe_resolve(common if common.is_absolute() else gitdir / common))
+            except OSError:
+                pass
+        else:
+            continue
+        dirs = list(dict.fromkeys(dirs))
+        protected = [root / name for root in dirs for name in (*_GIT_CONFIG_NAMES, "hooks")]
+        return GitMetadata(tuple(dirs), tuple(protected))
+    return GitMetadata()
 
 
 def _resolved(path: Path | str, cwd: Path | str | None) -> Path:
@@ -335,6 +416,11 @@ def confine_write(path: Path | str, cwd: Path | str) -> Path:
             raise SandboxViolation(
                 f"Sandbox policy denies writing {target}: it is a protected credential location."
             )
+    if git_metadata(cwd).protects(target):
+        raise SandboxViolation(
+            f"Sandbox policy denies writing {target}: repository git config and hooks are "
+            "protected because git runs them as commands."
+        )
     for root in writable_roots(cwd, policy):
         if _is_within(target, root) or _is_within(target, _safe_resolve(root)):
             return target
@@ -355,6 +441,7 @@ def _safe_resolve(path: Path) -> Path:
 __all__ = [
     "DEFAULT_CACHE_ROOTS",
     "DEFAULT_MODE",
+    "GitMetadata",
     "IsolationPolicy",
     "MODE_DANGER",
     "MODE_ENV",
@@ -368,6 +455,7 @@ __all__ = [
     "confine_read",
     "confine_write",
     "current_mode",
+    "git_metadata",
     "normalize_mode",
     "resolve_policy",
     "session_mode",

@@ -153,3 +153,27 @@ def test_bwrap_read_only_unshares_network(monkeypatch):
     plan = build_sandboxed_command("echo hi", Path("/work/proj"), mode=MODE_READ_ONLY)
     assert "--unshare-net" in plan.argv
     assert plan.argv[-3:] == ["/bin/sh", "-c", "echo hi"]
+
+
+def test_profiles_protect_git_config_and_hooks(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    (repo / ".git/hooks").mkdir(parents=True)
+    (repo / ".git/config").write_text("[core]\n")
+    root = repo.resolve()
+
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "seatbelt")
+    profile = build_sandboxed_command("git status", repo).argv[2]
+    assert f'(deny file-write* (subpath "{root}/.git/config"))' in profile
+    assert f'(deny file-write* (subpath "{root}/.git/hooks"))' in profile
+    assert "/modules/.*/(config|config\\.worktree|hooks)(/.*)?$" in profile
+
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "bwrap")
+    argv = build_sandboxed_command("git status", repo).argv
+    config = argv.index(f"{root}/.git/config")
+    assert argv[config - 1] == "--ro-bind"
+    # The read-only binds come after the writable workspace bind they override.
+    assert config > argv.index("--bind")
+
+    # read-only mode cannot write the repository at all, so no extra rules.
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "seatbelt")
+    assert "hooks" not in build_sandboxed_command("ls", repo, mode=MODE_READ_ONLY).argv[2]

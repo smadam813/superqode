@@ -24,9 +24,10 @@ def home(tmp_path, monkeypatch):
     root.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: root))
     monkeypatch.setattr(policy, "_user_config_path", lambda: root / ".superqode.yaml")
-    # pytest's tmp_path lives under the system temp directory, which is a
-    # writable root. Narrow temp to one directory so the boundary is visible.
-    monkeypatch.setattr(policy, "temp_roots", lambda: (Path("/tmp"), tmp_path / "temp"))
+    # pytest's tmp_path lives under the system temp directory (on Linux, /tmp
+    # itself), which is a writable root. Narrow temp to one directory so the
+    # boundary is visible.
+    monkeypatch.setattr(policy, "temp_roots", lambda: (tmp_path / "temp",))
     return root
 
 
@@ -121,7 +122,7 @@ def test_read_only_writable_roots_exclude_workspace(home, project):
     set_session_mode("read-only")
     roots = writable_roots(project)
     assert project.resolve() not in roots
-    assert Path("/tmp") in roots
+    assert roots == policy.temp_roots()
 
 
 def test_confine_read_blocks_credentials_and_symlinks_to_them(home, project):
@@ -160,7 +161,59 @@ def test_confinement_is_off_when_the_user_opts_out(home, project):
     assert confine_read(home / ".ssh/id_ed25519", project)
 
 
-def test_workspace_inside_a_denied_directory_stays_usable(home):
+def test_a_workspace_inside_a_denied_directory_is_not_exempted(home):
+    # Otherwise choosing ~/.ssh as the working directory would lift the deny.
     workspace = home / ".ssh" / "repo"
     workspace.mkdir(parents=True)
-    assert home / ".ssh" not in resolve_policy(workspace).deny_read
+    assert home / ".ssh" in resolve_policy(workspace).deny_read
+    with pytest.raises(SandboxViolation):
+        confine_read("id_ed25519", home / ".ssh")
+
+
+def _repo(root):
+    (root / ".git/hooks").mkdir(parents=True)
+    (root / ".git/config").write_text("[core]\n")
+    return root
+
+
+def test_git_config_and_hooks_are_write_protected(home, project):
+    _repo(project)
+    for name in (".git/config", ".git/hooks/pre-commit", ".git/modules/sub/config"):
+        with pytest.raises(SandboxViolation, match="git config and hooks"):
+            confine_write(name, project)
+    # Ordinary repository writes (objects, refs, the index) stay allowed.
+    assert confine_write(".git/index", project)
+    assert confine_write(".git/refs/heads/main", project)
+
+
+def test_git_protection_applies_from_a_subdirectory(home, project):
+    _repo(project)
+    sub = project / "pkg"
+    sub.mkdir()
+    with pytest.raises(SandboxViolation):
+        confine_write(project / ".git/config", sub)
+    # The repository's git directory is writable so commits work from below the root.
+    assert project.resolve() / ".git" in writable_roots(sub)
+
+
+def test_linked_worktree_git_directories_are_writable_but_protected(home, tmp_path):
+    main = _repo(tmp_path / "main")
+    gitdir = main / ".git/worktrees/wt"
+    gitdir.mkdir(parents=True)
+    (gitdir / "commondir").write_text("../..\n")
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    (worktree / ".git").write_text(f"gitdir: {gitdir}\n")
+
+    meta = policy.git_metadata(worktree)
+    assert meta.dirs == (gitdir.resolve(), (main / ".git").resolve())
+    assert confine_write(main / ".git/objects/ab/cdef", worktree)
+    with pytest.raises(SandboxViolation):
+        confine_write(main / ".git/config", worktree)
+    with pytest.raises(SandboxViolation):
+        confine_write(main / ".git/hooks/post-checkout", worktree)
+
+
+def test_a_new_repository_inside_the_workspace_is_not_blocked(home, project):
+    # `git init newproj` must work: only the workspace's own repository is protected.
+    assert confine_write("newproj/.git/config", project)

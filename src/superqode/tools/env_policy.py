@@ -2,7 +2,7 @@
 
 Filtering the environment passed to model-initiated commands means a
 prompt-injected ``env`` or ``printenv`` can't exfiltrate API keys.
-Opt-in, to preserve existing workflows:
+On by default:
 
 - ``filter-secrets`` (default) — drop variables whose names look
   secret-bearing (``*KEY*``, ``*TOKEN*``, ``*SECRET*``, ``*PASSWORD*``,
@@ -29,7 +29,9 @@ ALLOW_ENV = "SUPERQODE_SHELL_ENV_ALLOW"
 DEFAULT_POLICY = "filter-secrets"
 
 _SECRET_NAME_RE = re.compile(
-    r"(API_?KEY|ACCESS_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_?KEY|AUTH)",
+    r"(API_?KEY|ACCESS_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_?KEY|AUTH"
+    # A bare KEY word (STRIPE_KEY, KEY_FILE) but not KEYBOARD or MONKEY.
+    r"|(?:^|_)KEYS?(?:_|$))",
     re.IGNORECASE,
 )
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import sys
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ from .policy import (
     MODE_WORKSPACE_WRITE,
     SandboxUnavailable,
     VALID_MODES as _VALID_MODES,
+    git_metadata,
     normalize_mode,
     resolve_policy,
     writable_roots,
@@ -91,7 +93,13 @@ def _hidden_paths() -> list[Path]:
 
 
 def _seatbelt_profile(
-    cwd: Path, *, allow_network: bool, writable: list[Path], hidden: list[Path] = (), boundary=None
+    cwd: Path,
+    *,
+    allow_network: bool,
+    writable: list[Path],
+    hidden: list[Path] = (),
+    boundary=None,
+    git=None,
 ) -> str:
     """Build a Seatbelt (SBPL) profile: read all, write only to allowed roots."""
     import json
@@ -119,6 +127,16 @@ def _seatbelt_profile(
         lines.append("(deny network*)")
     for path in hidden:
         lines.append(f"(deny file-read* file-write* (subpath {json.dumps(str(path))}))")
+    if git is not None:
+        # Repository config and hooks make git run commands. SuperQode runs git
+        # on the host after sandboxed work, so that work must not change them.
+        for path in git.protected:
+            lines.append(f"(deny file-write* (subpath {json.dumps(str(path))}))")
+        for root in git.dirs:
+            modules = re.escape(str(root / "modules"))
+            lines.append(
+                f'(deny file-write* (regex #"^{modules}/.*/(config|config\\.worktree|hooks)(/.*)?$"))'
+            )
     if boundary:
         worker, controller, _ = boundary
         lines.append(f"(deny file-write* (subpath {json.dumps(str(worker / '.git'))}))")
@@ -187,15 +205,21 @@ def build_sandboxed_argv(
     allow_network: bool | None = None,
     extra_writable: tuple = (),
     allow_read: tuple = (),
+    workspace: Path | None = None,
 ) -> SandboxPlan:
     """Plan a sandboxed spawn of *shell_argv*.
+
+    *cwd* is where the process starts. *workspace* is the directory it may
+    write to; it defaults to *cwd*. Pass it when a command starts in a
+    subdirectory of the project, so the rest of the project stays writable.
 
     *extra_writable* adds writable directories for this spawn (for example a
     peer agent's own state directory). *allow_read* exempts paths from the
     credential deny-list (that agent's own login file). Both are for trusted
     callers; never pass model-supplied values.
     """
-    policy = resolve_policy(cwd)
+    root = Path(workspace) if workspace is not None else Path(cwd)
+    policy = resolve_policy(root)
     if mode is not None and normalize_mode(mode) is None:
         raise ValueError(f"Unknown sandbox mode {mode!r}")
     mode = normalize_mode(mode) or policy.mode
@@ -225,8 +249,9 @@ def build_sandboxed_argv(
     if allow_network is None:
         allow_network = mode == MODE_WORKSPACE_WRITE
     cwd = Path(cwd)
-    hidden = _denied_paths(policy, cwd, allow_read)
-    writable = _writable_roots(cwd, mode, policy, extra_writable)
+    hidden = _denied_paths(policy, root, allow_read)
+    writable = _writable_roots(root, mode, policy, extra_writable)
+    git = git_metadata(root) if mode == MODE_WORKSPACE_WRITE else None
 
     if backend == "seatbelt":
         profile = _seatbelt_profile(
@@ -235,6 +260,7 @@ def build_sandboxed_argv(
             writable=writable,
             hidden=hidden,
             boundary=boundary,
+            git=git,
         )
         argv = ["sandbox-exec", "-p", profile, *shell_argv]
         return SandboxPlan(argv=argv, applied=True, backend="seatbelt")
@@ -253,15 +279,24 @@ def build_sandboxed_argv(
             argv += ["--ro-bind", str(runtime), str(runtime)]
         argv += ["--ro-bind", str(worker), str(worker)]
     if mode == MODE_WORKSPACE_WRITE:
-        resolved = str(cwd.resolve())
+        resolved = str(root.resolve())
         argv += ["--bind", resolved, resolved]
         # Caches and user-granted roots. /tmp is already a private tmpfs.
         for root in writable:
             text = str(root)
             if text == resolved or text.startswith(("/tmp", "/private/", "/var/tmp")):
                 continue
-            if root.is_dir() and root.resolve() == root:
+            # Existing directories and single files (an agent's state file).
+            # A path that does not exist yet cannot be bound; its parent stays
+            # read-only, so first-run state must be created outside the sandbox.
+            if root.exists() and root.resolve() == root:
                 argv += ["--bind", text, text]
+    if git is not None:
+        # Read-only over the writable binds above. Git replaces config by
+        # renaming a lock file onto it, which a bind mount refuses.
+        for path in git.protected:
+            if path.exists():
+                argv += ["--ro-bind", str(path), str(path)]
     if boundary:
         metadata = boundary[0] / ".git"
         argv += ["--ro-bind", str(metadata), str(metadata)]
