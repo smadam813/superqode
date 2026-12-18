@@ -10,13 +10,20 @@ import secrets
 import socket
 
 
+def bind_loopback() -> socket.socket:
+    """A socket holding a free loopback port. Nothing is accepted yet."""
+    bound = socket.socket()
+    bound.bind(("127.0.0.1", 0))
+    return bound
+
+
 class HostMcpBridge:
-    def __init__(self, root: Path, permission, terminals):
+    def __init__(self, root: Path, permission, terminals, reserved: socket.socket | None = None):
         self.root, self.permission, self.terminals = root, permission, terminals
         self.token = secrets.token_urlsafe(32)
         self.server = None
         self.task = None
-        self.socket = None
+        self.socket = reserved
 
     async def read_text_file(self, path: str) -> str:
         from .acp_worker import scoped_path
@@ -96,8 +103,8 @@ class HostMcpBridge:
                     return
             await application(scope, receive, send)
 
-        self.socket = socket.socket()
-        self.socket.bind(("127.0.0.1", 0))
+        if self.socket is None:
+            self.socket = bind_loopback()
         self.socket.listen()
         port = self.socket.getsockname()[1]
 

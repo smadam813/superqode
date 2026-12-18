@@ -277,8 +277,12 @@ class ACPAgentManager:
                 filter_env=False,
                 allow_read=allowance.allow_read,
                 extra_writable=allowance.extra_writable,
-                # An agent cannot work without reaching its model provider.
+                # An agent cannot work without reaching its model provider:
+                # the egress proxy, with this agent's vendor hosts added for
+                # this process only.
                 allow_network=True,
+                allowed_hosts=allowance.hosts,
+                network_label=allowance.agent_id if allowance.trusted else "",
             )
 
             if proc.stdin is None or proc.stdout is None:

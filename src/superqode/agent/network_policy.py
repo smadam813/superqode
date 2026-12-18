@@ -18,40 +18,14 @@ import re
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
-# Trusted by default: package registries, language toolchains, source forges.
-DEFAULT_ALLOWED_DOMAINS = {
-    # Python
-    "pypi.org",
-    "pypi.python.org",
-    "files.pythonhosted.org",
-    # JS
-    "registry.npmjs.org",
-    "registry.yarnpkg.com",
-    # Rust / Go / Ruby
-    "crates.io",
-    "static.crates.io",
-    "index.crates.io",
-    "proxy.golang.org",
-    "sum.golang.org",
-    "goproxy.io",
-    "rubygems.org",
-    # Source forges
-    "github.com",
-    "raw.githubusercontent.com",
-    "codeload.github.com",
-    "objects.githubusercontent.com",
-    "gitlab.com",
-    "bitbucket.org",
-    # Containers / models
-    "ghcr.io",
-    "registry-1.docker.io",
-    "auth.docker.io",
-    "huggingface.co",
-    # OS package mirrors
-    "deb.debian.org",
-    "archive.ubuntu.com",
-    "security.ubuntu.com",
-}
+# One allow-list. The entries, their matching rules and the user's additions
+# all come from the sandbox egress policy (``superqode.sandbox.egress_proxy``),
+# which is what actually enforces them for sandboxed commands and the fetch
+# tools. This module only classifies a command line before it runs.
+from superqode.sandbox.egress_proxy import DEFAULT_ALLOWED_HOSTS, allowed_hosts, host_matches
+
+#: Trusted by default. The same tuple the egress proxy starts from.
+DEFAULT_ALLOWED_DOMAINS = frozenset(DEFAULT_ALLOWED_HOSTS)
 
 # Commands whose implicit destination is a known registry even without a URL.
 _IMPLICIT_REGISTRY = {
@@ -81,9 +55,22 @@ class NetworkVerdict:
 
 
 def load_allowlist() -> set[str]:
-    """Default allowlist plus any domains from ``SUPERQODE_NET_ALLOW`` (CSV)."""
-    extra = os.environ.get("SUPERQODE_NET_ALLOW", "")
-    domains = set(DEFAULT_ALLOWED_DOMAINS)
+    """The entries a command's destinations are classified against.
+
+    The sandbox egress allow-list (built-in defaults, ``SUPERQODE_NET_ALLOW``,
+    ``sandbox.network.allow`` in ``~/.superqode.yaml`` and session approvals),
+    plus the active governance bundle's ``allowed_hosts``. Governance hosts
+    only affect this classification (whether a command is prompted for or
+    denied up front); a bundle can come from the project, so it does not
+    widen what the sandbox lets through.
+    """
+    try:
+        from superqode.sandbox.policy import resolve_policy
+
+        policy = resolve_policy()
+    except Exception:
+        policy = None
+    domains = set(allowed_hosts(policy))
     try:
         from superqode.governance import active_governance
 
@@ -92,53 +79,69 @@ def load_allowlist() -> set[str]:
             domains.update(item.lower() for item in bundle.allowed_hosts)
     except Exception:
         pass
-    for item in extra.split(","):
-        item = item.strip().lower()
-        if item:
-            domains.add(item)
     return domains
 
 
-def _host_allowed(host: str, allowlist: set[str]) -> bool:
-    host = host.lower().split(":")[0]  # drop any port
-    return any(host == d or host.endswith("." + d) for d in allowlist)
+def _without_port(entry: str) -> str:
+    head, sep, tail = entry.rpartition(":")
+    return head if sep and tail.isdigit() and ":" not in head else entry
 
 
-def extract_hosts(command: str) -> list[str]:
-    """Pull destination hosts out of a network command (URLs, scp/git targets)."""
-    hosts: list[str] = []
+def _host_allowed(host: str, allowlist: set[str], port: int | None = None) -> bool:
+    """Same matching as the egress proxy (``host_matches``).
+
+    Without a known *port* a port-restricted entry still counts as naming a
+    trusted host.
+    """
+    name = _without_port(host.lower())
+    if port is not None:
+        return host_matches(name, port, allowlist)
+    return host_matches(name, 443, [_without_port(entry) for entry in allowlist])
+
+
+_SCHEME_PORTS = {"http": 80, "https": 443}
+
+
+def _destinations(command: str) -> list[tuple[str, int | None]]:
+    """``(host, port)`` for each destination; the port is None when unstated."""
+    hosts: list[tuple[str, int | None]] = []
     for match in _URL_RE.finditer(command):
         netloc = match.group(1)
         if "@" in netloc:  # strip creds: user:pass@host
             netloc = netloc.split("@", 1)[1]
-        hosts.append(netloc.split(":")[0])
+        host, _, rest = netloc.partition(":")
+        digits = re.match(r"\d+", rest)
+        scheme = match.group(0).partition("://")[0].lower()
+        hosts.append((host, int(digits.group()) if digits else _SCHEME_PORTS.get(scheme)))
     for match in _SCP_RE.finditer(command):
-        hosts.append(match.group(1))
+        hosts.append((match.group(1), None))
 
     if not hosts:
         # No explicit URL: infer the implicit registry for package managers.
         for token in command.split():
             base = token.split("/")[-1]
             if base in _IMPLICIT_REGISTRY:
-                hosts.append(_IMPLICIT_REGISTRY[base])
+                hosts.append((_IMPLICIT_REGISTRY[base], 443))
                 break
     # De-dupe, preserve order.
-    seen: set[str] = set()
-    ordered = []
-    for h in hosts:
-        if h and h not in seen:
-            seen.add(h)
-            ordered.append(h)
-    return ordered
+    return [item for item in dict.fromkeys(hosts) if item[0]]
+
+
+def extract_hosts(command: str) -> list[str]:
+    """Pull destination hosts out of a network command (URLs, scp/git targets)."""
+    return list(dict.fromkeys(host for host, _ in _destinations(command)))
 
 
 def check_network(command: str, allowlist: set[str] | None = None) -> NetworkVerdict:
     """Classify a network command's destinations against the allowlist."""
     allowlist = allowlist if allowlist is not None else load_allowlist()
-    hosts = extract_hosts(command)
+    destinations = _destinations(command)
+    hosts = list(dict.fromkeys(host for host, _ in destinations))
     if not hosts:
         return NetworkVerdict(status="unknown", hosts=[])
-    blocked = [h for h in hosts if not _host_allowed(h, allowlist)]
+    blocked = list(
+        dict.fromkeys(h for h, port in destinations if not _host_allowed(h, allowlist, port))
+    )
     if blocked:
         return NetworkVerdict(status="untrusted", hosts=hosts, blocked=blocked)
     return NetworkVerdict(status="trusted", hosts=hosts)
@@ -156,8 +159,8 @@ def check_destination(host: str, protocol: str) -> dict | None:
     if not hostname:
         return None
     hostname = hostname.rstrip(".").lower()
-    allowed = any(
-        hostname == domain or hostname.endswith("." + domain) for domain in load_allowlist()
+    allowed = _host_allowed(
+        hostname, load_allowlist(), port or {"http": 80, "https": 443}.get(protocol)
     )
     return {
         "host": hostname,

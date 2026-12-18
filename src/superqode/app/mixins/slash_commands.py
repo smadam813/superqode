@@ -1579,8 +1579,12 @@ class SlashCommandMixin:
         danger-full-access>`` sets the mode for this session (``off`` is accepted
         as another name for ``danger-full-access``). Confined modes run agent
         commands inside the OS sandbox (macOS Seatbelt / Linux bubblewrap):
-        ``workspace-write`` limits writes to the workspace, ``read-only`` also
-        denies writes and network. ``danger-full-access`` runs them unconfined.
+        ``workspace-write`` limits writes to the workspace and network to the
+        egress allow-list, ``read-only`` also denies writes and network.
+        ``danger-full-access`` runs them unconfined.
+
+        ``:sandbox allow <host>`` adds a host to the egress allow-list for this
+        session. It applies to the next command; nothing restarts.
         """
         from superqode.sandbox.local_sandbox import sandbox_status
         from superqode.sandbox.policy import (
@@ -1593,6 +1597,9 @@ class SlashCommandMixin:
 
         choices = (MODE_WORKSPACE_WRITE, MODE_READ_ONLY, MODE_DANGER)
         arg = (args or "").strip().lower()
+        if arg == "allow" or arg.startswith("allow "):
+            _sandbox_allow_hosts(arg[len("allow") :].split(), log)
+            return
         if arg:
             requested = MODE_DANGER if arg == MODE_OFF else arg
             if requested not in choices:
@@ -1652,14 +1659,34 @@ class SlashCommandMixin:
             t.append("  Writable:\n", style=THEME["text"])
             for root in status["writable"]:
                 t.append(f"    {root}\n", style=THEME["muted"])
+            network = status.get("network", {})
+            if network.get("access") == "proxy":
+                t.append(
+                    f"  Network:   {len(network.get('allow', []))} allow-listed hosts only, "
+                    f"through the egress proxy ({network.get('proxy')})\n",
+                    style=THEME["text"],
+                )
+                blocked = list(dict.fromkeys(d["host"] for d in network.get("recent_denials", [])))[
+                    -5:
+                ]
+                if blocked:
+                    t.append(f"  Blocked:   {', '.join(blocked)}\n", style=THEME["muted"])
+                    t.append(
+                        "             Allow one with :sandbox allow <host>\n", style=THEME["dim"]
+                    )
+            else:
+                t.append("  Network:   none\n", style=THEME["text"])
         t.append("\n  Modes: ", style=THEME["dim"])
         t.append("workspace-write", style=THEME["cyan"])
-        t.append(" (write workspace, network on) · ", style=THEME["dim"])
+        t.append(" (write workspace, allow-listed network) · ", style=THEME["dim"])
         t.append("read-only", style=THEME["cyan"])
         t.append(" (no writes/network) · ", style=THEME["dim"])
         t.append("danger-full-access", style=THEME["cyan"])
         t.append(" (no isolation)\n", style=THEME["dim"])
-        t.append("  Set with :sandbox <mode>\n", style=THEME["dim"])
+        t.append(
+            "  Set with :sandbox <mode> · allow a host with :sandbox allow <host>\n",
+            style=THEME["dim"],
+        )
         try:
             from superqode.agent.network_policy import load_allowlist, strict_mode
 
@@ -5394,3 +5421,37 @@ class SlashCommandMixin:
         else:
             # Search in current directory
             self._search_in_directory(term, log)
+
+
+def _sandbox_allow_hosts(hosts: list[str], log: ConversationLog) -> None:
+    """``:sandbox allow <host>...``: approve hosts for this session."""
+    from superqode.sandbox.egress_proxy import blocked_address_kind, entry_is_valid
+    from superqode.sandbox.policy import allow_host_for_session, resolve_policy
+
+    if not hosts:
+        log.add_error(
+            "Usage: :sandbox allow <host>. Example: :sandbox allow docs.example.com "
+            "(the host and its subdomains), or *.example.com for subdomains only."
+        )
+        return
+    for host in hosts:
+        if not entry_is_valid(host):
+            log.add_error(
+                f"'{host}' is not a host name. Use a name such as docs.example.com, "
+                "*.example.com, example.com:8443 or a public IP address."
+            )
+            continue
+        if blocked_address_kind(host) not in ("", "unparseable") or host == "localhost":
+            log.add_error(
+                f"{host} cannot be allowed: loopback, private and metadata addresses "
+                "are never reachable from the sandbox."
+            )
+            continue
+        allow_host_for_session(host)
+        note = ""
+        if not resolve_policy().confined:
+            note = " The sandbox is off, so commands already have unrestricted network."
+        log.add_success(
+            f"🛡 {host} is allowed for this session. It applies to the next command. "
+            "To keep it, add it to sandbox.network.allow in ~/.superqode.yaml." + note
+        )

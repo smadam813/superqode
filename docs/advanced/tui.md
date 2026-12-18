@@ -876,10 +876,15 @@ confining commands). Switch modes for the session with `:sandbox <mode>`:
 
 ```text
 :sandbox                      # show status
-:sandbox workspace-write      # default: confine writes to the workspace, temp and package caches
+:sandbox workspace-write      # default: confine writes to the workspace, temp and package caches; allow-listed network
 :sandbox read-only            # no writes outside temp, no network
 :sandbox danger-full-access   # no sandbox (alias: off)
+:sandbox allow docs.example.com   # let sandboxed commands reach a host, for this session
 ```
+
+A command that fails because the sandbox refused a host ends with a line that
+names the host. `:sandbox allow <host>` applies to the next command. See
+[Network](safety-permissions.md#network).
 
 A `:sandbox <mode>` choice overrides `SUPERQODE_SANDBOX` and `~/.superqode.yaml`
 for the session and is passed to child `superqode` processes. A project's

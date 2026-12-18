@@ -42,7 +42,9 @@ For `local-os`, the report adds the active policy: the mode, the source that
 selected it (`default`, `session`, `environment`, `user-config`,
 `project-config` or `governance`), the backend, whether commands are
 `confined`, `blocked` or `unconfined`, the denied credential paths and the
-writable roots.
+writable roots. It also shows the network access, whether the egress proxy is
+running and on which port, the full egress allow-list and recently blocked
+hosts.
 
 When `local-os` is `missing`, the default `workspace-write` mode cannot be
 enforced and SuperQode refuses to run model-issued commands. On Linux, install
@@ -107,8 +109,10 @@ superqode -p --sandbox <mode> "task"
 The flag is the strongest source for the mode. It overrides `SUPERQODE_SANDBOX`
 and `sandbox.mode` in `~/.superqode.yaml`. A project's `superqode.yaml` and
 governance `guardrails.sandbox` can still tighten the result, and can never
-loosen it. In the TUI, `:sandbox <mode>` makes the same session choice and
-`:sandbox` shows the active mode. Both the flag and `:sandbox <mode>` export
+loosen it. In the TUI, `:sandbox <mode>` makes the same session choice,
+`:sandbox` shows the active mode and recently blocked hosts, and
+`:sandbox allow <host>` adds a host to the
+[egress allow-list](../advanced/safety-permissions.md#network) for the session. Both the flag and `:sandbox <mode>` export
 the choice as `SUPERQODE_SANDBOX`, so child `superqode` processes started by
 the session resolve the same mode.
 

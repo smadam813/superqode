@@ -62,7 +62,10 @@ class TerminalACPClient(DesktopACPClient):
             self.project_root.resolve(), self._host_permission, lambda *_: None
         )
         self._terminal_host_bridge = HostMcpBridge(
-            self.project_root.resolve(), self._host_permission, self._terminal_host_processes
+            self.project_root.resolve(),
+            self._host_permission,
+            self._terminal_host_processes,
+            self.host_tools_socket(),
         )
         self.host_mcp_servers = [await self._terminal_host_bridge.start()]
 

@@ -23,6 +23,15 @@ from typing import Any, Dict, Optional
 from html.parser import HTMLParser
 import re
 
+from superqode.sandbox.guarded_http import EgressDenied, guarded_urlopen
+from superqode.sandbox.policy import (
+    IsolationPolicy,
+    SandboxViolation,
+    confine_write,
+    resolve_policy,
+)
+from superqode.sandbox.safe_write import confined_output
+
 from .base import Tool, ToolResult, ToolContext
 
 
@@ -70,6 +79,9 @@ class FetchTool(Tool):
     - Configurable size limits
     - Timeout protection
     - No file:// URLs
+    - Destinations are checked against the sandbox egress policy, on every
+      redirect hop: loopback, private and cloud-metadata addresses are always
+      refused, and in a confined sandbox mode the host must be allow-listed.
     """
 
     read_only = True
@@ -132,11 +144,14 @@ class FetchTool(Tool):
             )
 
         try:
+            # Resolved here: the executor thread does not see the governance bundle.
+            policy = resolve_policy(ctx.working_directory)
             # Run fetch in executor to not block
             loop = asyncio.get_event_loop()
             result = await asyncio.wait_for(
                 loop.run_in_executor(
-                    None, lambda: self._sync_fetch(url, headers, timeout, max_size)
+                    None,
+                    lambda: self._sync_fetch(url, headers, timeout, max_size, policy=policy),
                 ),
                 timeout=timeout + 5,  # Extra buffer for executor
             )
@@ -169,7 +184,12 @@ class FetchTool(Tool):
             return ToolResult(success=False, output="", error=f"Fetch error: {str(e)}")
 
     def _sync_fetch(
-        self, url: str, headers: Dict[str, str], timeout: int, max_size: int
+        self,
+        url: str,
+        headers: Dict[str, str],
+        timeout: int,
+        max_size: int,
+        policy: Optional[IsolationPolicy] = None,
     ) -> Dict[str, Any]:
         """Synchronous fetch implementation."""
         try:
@@ -189,7 +209,7 @@ class FetchTool(Tool):
             # Create SSL context
             ctx = ssl.create_default_context()
 
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as response:
+            with guarded_urlopen(req, timeout=timeout, context=ctx, policy=policy) as response:
                 content_type = response.headers.get("Content-Type", "")
 
                 # Read with size limit
@@ -210,6 +230,8 @@ class FetchTool(Tool):
 
                 return {"content": text, "content_type": content_type}
 
+        except EgressDenied as e:
+            return {"error": str(e)}
         except urllib.error.HTTPError as e:
             return {"error": f"HTTP {e.code}: {e.reason}"}
         except urllib.error.URLError as e:
@@ -280,7 +302,9 @@ class DownloadTool(Tool):
     """
     Download a file from a URL.
 
-    Saves the file to the specified path.
+    Saves the file to the specified path. The destination must be writable
+    under the sandbox policy (the workspace, by default) and the URL passes
+    the same egress check as the fetch tool, on every redirect hop.
     """
 
     DEFAULT_TIMEOUT = 60
@@ -320,14 +344,21 @@ class DownloadTool(Tool):
                 success=False, output="", error="Only http:// and https:// URLs are supported"
             )
 
-        file_path = Path(path)
-        if not file_path.is_absolute():
-            file_path = ctx.working_directory / file_path
+        try:
+            file_path = confine_write(path, ctx.working_directory)
+        except SandboxViolation as e:
+            return ToolResult(success=False, output="", error=str(e))
 
         try:
+            policy = resolve_policy(ctx.working_directory)
             loop = asyncio.get_event_loop()
             result = await asyncio.wait_for(
-                loop.run_in_executor(None, lambda: self._sync_download(url, file_path, timeout)),
+                loop.run_in_executor(
+                    None,
+                    lambda: self._sync_download(
+                        url, file_path, timeout, policy, ctx.working_directory
+                    ),
+                ),
                 timeout=timeout + 5,
             )
 
@@ -347,7 +378,9 @@ class DownloadTool(Tool):
         except Exception as e:
             return ToolResult(success=False, output="", error=f"Download error: {str(e)}")
 
-    def _sync_download(self, url: str, file_path: Path, timeout: int) -> Dict[str, Any]:
+    def _sync_download(
+        self, url: str, file_path: Path, timeout: int, policy: IsolationPolicy, cwd: Path
+    ) -> Dict[str, Any]:
         """Synchronous download implementation."""
         try:
             req = urllib.request.Request(url)
@@ -355,10 +388,8 @@ class DownloadTool(Tool):
 
             ctx = ssl.create_default_context()
 
-            file_path.parent.mkdir(parents=True, exist_ok=True)
-
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as response:
-                with open(file_path, "wb") as f:
+            with guarded_urlopen(req, timeout=timeout, context=ctx, policy=policy) as response:
+                with confined_output(file_path, cwd) as f:
                     total = 0
                     while True:
                         chunk = response.read(8192)
@@ -367,12 +398,14 @@ class DownloadTool(Tool):
 
                         total += len(chunk)
                         if total > self.MAX_SIZE:
-                            return {"error": f"File exceeds maximum size of {self.MAX_SIZE} bytes"}
+                            raise ValueError(f"File exceeds maximum size of {self.MAX_SIZE} bytes")
 
                         f.write(chunk)
 
                 return {"size": total}
 
+        except EgressDenied as e:
+            return {"error": str(e)}
         except urllib.error.HTTPError as e:
             return {"error": f"HTTP {e.code}: {e.reason}"}
         except urllib.error.URLError as e:

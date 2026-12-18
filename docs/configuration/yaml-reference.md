@@ -302,7 +302,7 @@ mcp_servers:
 
 The OS sandbox policy for commands and tools that a model starts. The full
 policy is read from `~/.superqode.yaml`. A project's `./superqode.yaml` can only
-tighten `mode` and add `deny_read` paths; its `allow_write`, `network.allow` and
+tighten `mode` and add `deny_read` paths; its `allow_write`, `network` and
 `acp` entries are ignored.
 
 ```yaml
@@ -314,13 +314,17 @@ sandbox:
     - ~/Developer/shared-build-cache
   network:
     allow:
-      - registry.npmjs.org
+      - docs.example.com          # the host and its subdomains
+      - "*.internal.example.com"  # subdomains only
+      - mirror.example.com:8443   # one port
+    allow_local: false
   acp:
     my-agent:
       command: "npx -y my-agent acp"
       allow_read: [~/.my-agent/auth.json]
       allow_write: [~/.my-agent]
       env: [MY_AGENT_API_KEY]
+      hosts: [api.my-agent.example]
 ```
 
 | Field | Type | Default | Description |
@@ -328,11 +332,13 @@ sandbox:
 | `mode` | string | `workspace-write` | `workspace-write`, `read-only`, or `danger-full-access` (alias `off`). `--sandbox`, `:sandbox` and `SUPERQODE_SANDBOX` take precedence |
 | `deny_read` | array | `[]` | Paths added to the built-in credential deny-list |
 | `allow_write` | array | `[]` | Extra writable directories in `workspace-write` (user config only). On Linux the directory must already exist. Does not override the paths that are never writable |
-| `network.allow` | array | `[]` | Hosts for the egress allow-list (user config only). Recorded in this release; enforcement is planned |
+| `network.allow` | array | `[]` | Hosts added to the egress allow-list that sandboxed commands and the fetch tools are held to (user config only). An entry covers the host and its subdomains; `*.example.com` covers subdomains only; `host:port` restricts the port; an IP address must be listed exactly. Read again on every request, so a change needs no restart. Loopback, private and metadata addresses cannot be allowed |
+| `network.allow_local` | boolean | `false` | `true` lets sandboxed commands on macOS connect to ports on this machine (user config only). No effect on Linux, where each command has a private loopback |
 | `acp.<id>.command` | string or array | unset | Exact launch command lines bound to this id (user config only). Needed only for a wrapper launch such as `npx`, which is otherwise unidentified and gets no allowance |
 | `acp.<id>.allow_read` | array | `[]` | Credential deny-list entries a peer agent may read (user config only). An entry is lifted only when named exactly. Absolute or `~` paths |
 | `acp.<id>.allow_write` | array | `[]` | Extra writable paths for that peer agent (user config only). Absolute or `~` paths |
 | `acp.<id>.env` | array | `[]` | Variable names that peer agent keeps through the secret filter (user config only) |
+| `acp.<id>.hosts` | array | `[]` | Egress allow-list entries for that peer agent's process only, added to its built-in vendor hosts (user config only) |
 
 `sandbox: read-only` is shorthand for `sandbox: {mode: read-only}`.
 

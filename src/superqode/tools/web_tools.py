@@ -29,6 +29,9 @@ from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional
 from dataclasses import dataclass
 
+from superqode.sandbox.guarded_http import EgressDenied, guarded_urlopen
+from superqode.sandbox.policy import IsolationPolicy, resolve_policy
+
 from .base import Tool, ToolResult, ToolContext
 from .web_search.providers import SearchOptions, SearchResult
 
@@ -726,10 +729,10 @@ Useful for reading documentation, API responses, web pages, etc."""
 
         try:
             loop = asyncio.get_running_loop()
-            fetch_call = (
-                (lambda: self._sync_fetch(url, timeout, max_size, headers))
-                if headers
-                else (lambda: self._sync_fetch(url, timeout, max_size))
+            # Resolved here: the executor thread does not see the governance bundle.
+            policy = resolve_policy(ctx.working_directory)
+            fetch_call = lambda: self._sync_fetch(  # noqa: E731
+                url, timeout, max_size, headers, policy=policy
             )
             result = await asyncio.wait_for(
                 loop.run_in_executor(None, fetch_call),
@@ -860,6 +863,7 @@ Useful for reading documentation, API responses, web pages, etc."""
         timeout: int | float | None = None,
         max_size: int | None = None,
         headers: Dict[str, str] | None = None,
+        policy: IsolationPolicy | None = None,
     ) -> Dict[str, Any]:
         """Synchronous fetch implementation."""
         timeout = timeout or self.DEFAULT_TIMEOUT
@@ -877,7 +881,9 @@ Useful for reading documentation, API responses, web pages, etc."""
 
             ctx = ssl.create_default_context()
 
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as response:
+            # Same egress decision as sandboxed commands, re-checked on every
+            # redirect hop. Private and metadata addresses are always refused.
+            with guarded_urlopen(req, timeout=timeout, context=ctx, policy=policy) as response:
                 content_type = response.headers.get("Content-Type", "")
 
                 # Read with size limit
@@ -900,6 +906,8 @@ Useful for reading documentation, API responses, web pages, etc."""
 
                 return {"content": text, "content_type": content_type, "truncated": truncated}
 
+        except EgressDenied as e:
+            return {"error": str(e)}
         except urllib.error.HTTPError as e:
             return {"error": f"HTTP {e.code}: {e.reason}"}
         except urllib.error.URLError as e:

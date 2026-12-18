@@ -98,11 +98,15 @@ def test_target_and_checks_are_spawned_inside_the_sandbox(monkeypatch, bench_wor
         assert kwargs["cwd"] == str(workspace)
         assert "EXAMPLE_API_KEY" not in kwargs["env"] and kwargs["env"]["PLAIN_SETTING"] == "1"
         assert kwargs["start_new_session"] is (os.name == "posix")
-    assert target_argv[3:] == [sys.executable, "-c", "pass", "do it"]
-    assert check_argv[3:] == [sys.executable, "-V"]
+    # The target is a peer agent: it gets the egress proxy, set up by an env prefix.
+    assert target_argv[-4:] == [sys.executable, "-c", "pass", "do it"]
+    assert check_argv[-2:] == [sys.executable, "-V"]
     # The agent under test must reach its model provider whatever the policy
-    # says about the network; a grader just follows the policy.
-    assert "(deny network*)" not in target_argv[2]
+    # says about the network: it always gets the egress proxy, never direct
+    # network. A grader just follows the policy.
+    assert "(deny network*)" in target_argv[2]
+    assert '(allow network-outbound (remote ip "localhost:' in target_argv[2]
+    assert any(part.startswith("HTTPS_PROXY=http://127.0.0.1:") for part in target_argv)
 
 
 def test_benchmark_fails_closed_without_a_sandbox_backend(monkeypatch, bench_workspace):

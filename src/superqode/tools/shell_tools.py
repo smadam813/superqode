@@ -15,6 +15,7 @@ Performance features:
 """
 
 import asyncio
+import time
 import os
 import signal
 from pathlib import Path
@@ -215,6 +216,28 @@ class BashTool(Tool):
         )
 
     @staticmethod
+    def _egress_notice(started: float, metadata: Dict[str, Any]) -> str:
+        """A line naming hosts the sandbox refused while this command ran.
+
+        A blocked HTTPS request usually surfaces as a bare "CONNECT tunnel
+        failed" from the tool, which says nothing about what to do. The egress
+        proxy recorded the host; this turns it into one actionable line. Hosts
+        only, and only for ordinary commands (not a peer agent's own scope).
+        Concurrent commands share the record, so a line can name a host that
+        another command asked for in the same seconds.
+        """
+        try:
+            from superqode.sandbox.egress_proxy import denial_notice, recent_denials
+
+            denials = recent_denials(since=started, scope="")
+            notice = denial_notice(denials)
+        except Exception:
+            return ""
+        if notice:
+            metadata["sandbox_denied_hosts"] = list(dict.fromkeys(d.host for d in denials))
+        return notice
+
+    @staticmethod
     async def _stop_process(process):
         """Stop the command tree and reap it before returning to the caller."""
         if os.name == "nt":
@@ -251,6 +274,7 @@ class BashTool(Tool):
         ctx: ToolContext,
     ) -> ToolResult:
         """Execute command and buffer all output (original behavior)."""
+        started = time.time()
         process = await self._spawn(command, cwd, ctx.working_directory)
 
         try:
@@ -297,6 +321,8 @@ class BashTool(Tool):
         }
         if spill_path is not None:
             metadata["spilled_to"] = str(spill_path)
+        if not success and (notice := self._egress_notice(started, metadata)):
+            output = f"{output}\n{notice}" if output else notice
         return ToolResult(
             success=success,
             output=output,
@@ -329,6 +355,7 @@ class BashTool(Tool):
         always drained to EOF so a chatty process never deadlocks on a full
         pipe. Only the bounded preview is sent to the model.
         """
+        started = time.time()
         process = await self._spawn(command, cwd, ctx.working_directory)
 
         output_chunks = []  # full output for the spill file (bounded by hard cap)
@@ -427,6 +454,9 @@ class BashTool(Tool):
         }
         if spill_path is not None:
             metadata["spilled_to"] = str(spill_path)
+        if not success and (notice := self._egress_notice(started, metadata)):
+            output = f"{output}\n{notice}" if output else notice
+            await ctx.emit_output(f"\n{notice}\n")
         return ToolResult(
             success=success,
             output=output,

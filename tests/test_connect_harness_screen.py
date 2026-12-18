@@ -1693,6 +1693,24 @@ def test_an_exported_vendor_key_attaches_without_a_model_step(monkeypatch):
     assert stub._key_harness_session is None
 
 
+def test_a_local_pick_opens_that_servers_port_to_that_agent_only(monkeypatch):
+    """The agent is sandboxed, and this machine's loopback is refused to it."""
+    from superqode.providers.dynamic import resolve_provider_def
+
+    _clear_key_envs(monkeypatch)
+    monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:11999")
+    stub = _attach_stub()
+    stub._begin_key_harness(get_connection_profile("opencode-key"), FakeLog())
+    assert stub._attach_key_harness_over_acp(
+        "ollama", "qwen3:8b", resolve_provider_def("ollama"), FakeLog()
+    )
+
+    assert stub._acp_session_loopback_ports("opencode") == (11999,)
+    assert stub._acp_session_loopback_ports("claude") == ()
+    stub._clear_acp_extra_env()
+    assert stub._acp_session_loopback_ports("opencode") == ()
+
+
 def test_a_local_pick_never_invents_a_variable_the_agent_may_not_read(monkeypatch):
     """`OLLAMA_HOST` describes Ollama's client, not what Qwen Code reads.
 

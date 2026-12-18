@@ -372,7 +372,10 @@ def test_control_sockets_are_unreachable(project, monkeypatch):
             servers.append(server)
         monkeypatch.setenv("DOCKER_HOST", f"unix://{blocked}")
         assert "in" not in _run([sys.executable, "-c", client, str(blocked)], project).stdout
-        assert "in" in _run([sys.executable, "-c", client, str(other)], project).stdout
+        reached = "in" in _run([sys.executable, "-c", client, str(other)], project).stdout
+        # With the egress proxy, Seatbelt denies every Unix socket, not only the
+        # listed ones. On Linux a socket that is not listed stays reachable.
+        assert reached is (sys.platform != "darwin")
     finally:
         for server in servers:
             server.close()

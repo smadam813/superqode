@@ -77,6 +77,7 @@ def _local_policy_report() -> dict:
         "deny_read": status["deny_read"],
         "writable": status["writable"],
         "allowed_hosts": status["allowed_hosts"],
+        "network": status["network"],
     }
     if status["blocked"]:
         report["help"] = status["help"]
@@ -103,8 +104,33 @@ def _echo_local_policy(policy: dict) -> None:
     click.echo(f"  writable roots ({len(policy['writable'])}):")
     for path in policy["writable"]:
         click.echo(f"    {path}")
-    if policy["allowed_hosts"]:
-        click.echo(f"  allowed hosts: {', '.join(policy['allowed_hosts'])}")
+    network = policy.get("network") or {}
+    access = {
+        "proxy": "allow-listed hosts only, through the egress proxy",
+        "offline": "none",
+        "direct": "unrestricted",
+    }.get(network.get("access"), "unknown")
+    click.echo(f"  network:  {access}")
+    if network.get("access") == "proxy":
+        if network.get("proxy") == "running":
+            click.echo(f"  egress proxy: running on 127.0.0.1:{network.get('port')}")
+        else:
+            click.echo("  egress proxy: starts with the first sandboxed command that uses it")
+        local = "allowed" if network.get("allow_local") else "blocked (sandbox.network.allow_local)"
+        click.echo(f"  connections to this machine's own ports: {local}")
+        allow = network.get("allow", [])
+        click.echo(f"  allowed hosts ({len(allow)}), each with its subdomains:")
+        for host in allow:
+            click.echo(f"    {host}")
+        if policy["allowed_hosts"]:
+            click.echo(f"  added by you: {', '.join(policy['allowed_hosts'])}")
+        click.echo(
+            "  add one: sandbox.network.allow in ~/.superqode.yaml, or :sandbox allow <host>"
+        )
+        for denial in network.get("recent_denials", [])[-10:]:
+            click.echo(
+                f"  recently blocked: {denial['host']}:{denial['port']} ({denial['reason']})"
+            )
 
 
 @sandbox.command("run", context_settings={"ignore_unknown_options": True})
