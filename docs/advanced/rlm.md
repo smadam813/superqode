@@ -255,7 +255,10 @@ Later:
 
 The default `host` profile runs Python with the permissions of the SuperQode
 process. Python can import `os`, use `subprocess`, read environment variables
-and access anything available to that process. The harness picker shows this
+and access anything available to that process. The
+[OS sandbox](safety-permissions.md#what-the-sandbox-does-not-cover) does not
+confine this kernel, because the Python runs inside the SuperQode process. Only
+commands started through its `shell.run` helper are sandboxed. The harness picker shows this
 warning before activation, and the switch card repeats it on every route that
 activates the harness, including `:harness switch rlm` and
 `:connect harness-rlm`. Unattended execution requires the same explicit

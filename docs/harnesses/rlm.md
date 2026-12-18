@@ -64,7 +64,7 @@ flowchart TD
 
 ### Permission & Sandbox Model (`src/superqode/rlm/sandbox.py`)
 - **Approvals:** `supports_approvals: false` (`approval_profile: none`).
-- **Host (`rlm`):** Runs with host process permissions (`pure_permissions: true`).
+- **Host (`rlm`):** Runs with host process permissions (`pure_permissions: true`). Model-written Python executes inside the SuperQode process and is not confined by the OS sandbox. Only `shell.run` commands go through `superqode.sandbox.spawn`.
 - **Docker (`rlm-docker`):** One container per root session (or per child with `sandbox_granularity: child`), `/workspace` bind-mounted, read-only root FS, dropped Linux capabilities, `no-new-privileges`, memory/CPU/PID limits, no Docker socket, network disabled by default. `rlm.run` and `llm_query` proxy back to the host so API keys and quotas never enter the container.
 - **Monty (`rlm-monty`):** Requires `superqode[monty]`. `shell.run`, `workspace.write`, `workspace.edit`, `rlm.run`, and completion gates all refuse. Defaults: `monty_max_workers: 4`, `monty_memory_bytes: 64 MiB`, `monty_recursion_depth: 256`, `monty_suspensions: 512`.
 

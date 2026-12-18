@@ -1,39 +1,44 @@
 # Safety and permissions
 
 The selected execution route determines which permissions, isolation and recovery
-controls apply. Commands and tools that a model starts on your machine run inside
-the [OS sandbox](#os-sandbox) by default. A local working directory on its own is
-not an operating-system sandbox. Check the active route details before running an
-unfamiliar task.
+controls apply. Commands and tools that SuperQode's native harnesses start on your
+machine run inside the [OS sandbox](#os-sandbox) by default. Vendor agent CLIs and
+some other routes are [not covered](#what-the-sandbox-does-not-cover). A local
+working directory on its own is not an operating-system sandbox. Check the active
+route details before running an unfamiliar task.
 
 | Route | Execution and approvals | Recovery boundary |
 | --- | --- | --- |
 | Native Core | SuperQode tool policy and configured execution backend. Local execution uses the host account, confined by the [OS sandbox](#os-sandbox) unless you choose `danger-full-access`. | Conversation state and bounded Git task checkpoints where available. |
-| PiPy and CodeGem | Tools run with host process permissions. These routes have no interactive tool approval manager or tool sandbox. Host-enforced workflow restrictions can still reject calls. | Conversation checkpoints do not snapshot or restore files. |
-| Vendor CLI, SDK or ACP agent | The vendor owns its runtime. Supported or negotiated host controls vary by adapter and version. | Native resume, transcript replay and a fresh session are different operations. Inspect the active route. |
-| RLM and optional runtimes | Host, container or other execution settings depend on the runtime configuration. | Inspect the selected runtime's checkpoint coverage. Do not infer file recovery from the checkpoint capability alone. |
+| PiPy and CodeGem | These routes have no interactive tool approval manager. Their tools run under the same [OS sandbox](#os-sandbox) as Core unless you choose `danger-full-access`. Host-enforced workflow restrictions can still reject calls. | Conversation checkpoints do not snapshot or restore files. |
+| Vendor CLI, SDK or ACP agent | The vendor owns its runtime. Supported or negotiated host controls vary by adapter and version. A peer agent started through the ACP client runs inside the [OS sandbox](#peer-agents). A vendor CLI or SDK runtime started any other way is not confined by SuperQode. | Native resume, transcript replay and a fresh session are different operations. Inspect the active route. |
+| RLM and optional runtimes | Host, container or other execution settings depend on the runtime configuration. The RLM `host` kernel runs model-written Python inside the SuperQode process; the OS sandbox confines only its shell helper. | Inspect the selected runtime's checkpoint coverage. Do not infer file recovery from the checkpoint capability alone. |
 | Remote harness | The server controls its execution environment and policy. | Recovery depends on the server contract. |
 
 ## OS sandbox
 
 The OS sandbox is on by default. It uses macOS Seatbelt (`sandbox-exec`) or Linux
-Bubblewrap (`bwrap`) to confine every process a model can start, and the
-in-process file tools apply the same path rules.
+Bubblewrap (`bwrap`) to confine the processes SuperQode's own tools start for a
+model, and the in-process file tools apply the same path rules. It does not
+cover every route: read [What the sandbox does not cover](#what-the-sandbox-does-not-cover)
+before relying on it.
 
-!!! warning "Breaking change"
-    Earlier releases ran model-issued commands without a sandbox unless
-    `SUPERQODE_SANDBOX` was set. The default is now `workspace-write`, and
-    SuperQode refuses to run a command when the host cannot provide a sandbox.
-    Windows has no sandbox backend, so Windows users must choose
-    `danger-full-access` explicitly or run SuperQode inside WSL. Secret-named
-    environment variables are also removed from model-run commands by default.
-    See [Shell environment](#shell-environment).
+!!! warning "Breaking changes"
+    - Earlier releases ran model-issued commands without a sandbox unless
+      `SUPERQODE_SANDBOX` was set. The default is now `workspace-write`.
+    - SuperQode refuses to run a command when the host cannot provide a
+      sandbox. Windows has no backend, so Windows users must choose
+      `danger-full-access` explicitly or run SuperQode inside WSL.
+    - Secret-named environment variables are removed from model-run commands.
+      See [Shell environment](#shell-environment).
+    - `~/.ssh` is unreadable and the SSH agent is withheld, so Git over SSH
+      does not work from sandboxed commands. See [Git](#git).
 
 ### Modes
 
 | Mode | Reads | Writes | Direct network |
 | --- | --- | --- | --- |
-| `workspace-write` (default) | Anywhere except the [credential deny-list](#credential-deny-list) | The workspace, temporary directories, package caches and your `sandbox.allow_write` entries | Allowed in this release |
+| `workspace-write` (default) | Anywhere except the [credential deny-list](#credential-deny-list) | The workspace, temporary directories, package caches and your `sandbox.allow_write` entries, minus the [protected paths](#paths-that-are-never-writable) | Allowed in this release |
 | `read-only` | Anywhere except the credential deny-list | Temporary directories only | Denied |
 | `danger-full-access` (alias `off`) | Unrestricted | Unrestricted | Allowed |
 
@@ -42,22 +47,36 @@ or a governance bundle cannot.
 
 Writable locations in `workspace-write`:
 
-- the working directory of the session
+- the workspace, which is the project directory of the session. A command that starts in a subdirectory can still write to the whole project.
+- the Git directory of the repository the workspace belongs to, when it lies outside the workspace (a linked worktree, or a workspace below the repository root), so commits work. The [Git](#git) limits apply.
 - temporary directories: `/tmp`, `/private/tmp`, `/private/var/folders`, `/var/tmp` and `$TMPDIR`
 - package caches under your home directory: `~/.cache`, `~/.npm`, `~/Library/Caches`, `~/.cargo/registry`, `~/.cargo/git` and `~/go/pkg`
 - every path listed under `sandbox.allow_write` in `~/.superqode.yaml`
 
-On Linux, `/tmp` inside the sandbox is a private temporary filesystem. Files a
-sandboxed command writes there are not visible on the host `/tmp`.
+### Paths that are never writable
+
+These paths under your home directory stay read-only in every confined mode,
+even when they sit inside a writable root or you list a parent under
+`sandbox.allow_write`:
+
+| Path | Reason |
+| --- | --- |
+| `~/.superqode.yaml`, `~/.superqode/superqode.yaml` | Your SuperQode configuration. It can select `danger-full-access` and widen the sandbox. |
+| `~/.superqode/mcp.json` | Your MCP server list. It names commands SuperQode starts. |
+| `~/.superqode/agents` | Your agent definitions. They name commands SuperQode starts. |
 
 ### Mode selection order
 
 The first source that names a valid mode wins:
 
-1. `--sandbox <mode>` on the command line, or `:sandbox <mode>` in the TUI. This choice lasts for the session.
+1. `--sandbox <mode>` on the command line, or `:sandbox <mode>` in the TUI. This choice lasts for the session and is passed to child `superqode` processes through `SUPERQODE_SANDBOX`.
 2. The `SUPERQODE_SANDBOX` environment variable.
 3. `sandbox:` in `~/.superqode.yaml`.
 4. The default, `workspace-write`.
+
+`--sandbox` also accepts execution capability profiles such as `no-shell` or
+`docker`. A capability profile does not change the OS sandbox mode. See
+[Sandbox Commands](../cli-reference/sandbox-commands.md).
 
 ```yaml
 # ~/.superqode.yaml
@@ -67,18 +86,24 @@ sandbox:
     - ~/.npmrc
     - ~/work/secrets
   allow_write:
+    - ~/.gradle
     - ~/Developer/shared-build-cache
   network:
     allow:
       - registry.npmjs.org
+  acp:
+    my-agent:
+      allow_write:
+        - ~/.my-agent
 ```
 
 | Key | Effect |
 | --- | --- |
 | `mode` | Sandbox mode when no flag, TUI command or environment variable selects one. `sandbox: read-only` is accepted as shorthand for `sandbox: {mode: read-only}`. |
 | `deny_read` | Extra paths added to the credential deny-list. Relative paths resolve against your home directory. |
-| `allow_write` | Extra writable directories in `workspace-write`. Relative paths resolve against your home directory. |
-| `network.allow` | Hosts for the egress allow-list. The list is recorded and reported in this release. Egress filtering that enforces it is planned. |
+| `allow_write` | Extra writable directories in `workspace-write`. Relative paths resolve against your home directory. On Linux the directory must already exist. |
+| `network.allow` | Hosts for the egress allow-list. The list is recorded and reported in this release. It is not enforced. |
+| `acp.<id>` | Extra allowances for one peer agent. See [Peer agents](#peer-agents). |
 
 A project's `superqode.yaml` and a governance bundle are loaded from repository
 files, so they are not trusted to loosen your choice. They can only tighten it:
@@ -86,7 +111,7 @@ files, so they are not trusted to loosen your choice. They can only tighten it:
 - `sandbox.mode` in the project's `superqode.yaml` applies only when it is stricter than the mode already selected. `read-only` is stricter than `workspace-write`, which is stricter than `danger-full-access`.
 - `sandbox.deny_read` in the project's `superqode.yaml` adds denied paths. Relative paths resolve against the workspace.
 - `guardrails.sandbox` in a [governance bundle](contextual-policy.md) sets a minimum mode of `workspace-write` or `read-only`.
-- Project `allow_write` and `network.allow` entries are ignored.
+- Project `allow_write`, `network.allow` and `acp` entries are ignored.
 
 ### Credential deny-list
 
@@ -104,50 +129,224 @@ The deny-list holds even when the working directory is inside one of these
 locations. To work in such a directory, choose `danger-full-access` for that
 session.
 
+**macOS keychain.** The keychain is protected on macOS. The files under
+`~/Library/Keychains` are denied, and so are the system services that serve
+keychain items. `security find-generic-password` fails inside the sandbox, and
+so does any tool that stores its login in the keychain, including Git's
+`osxkeychain` credential helper. The one exception is a
+[peer agent](#peer-agents) whose profile grants the keychain.
+
+**SSH.** `~/.ssh` is unreadable and the SSH agent is unreachable:
+`SSH_AUTH_SOCK` is removed from the environment and the agent socket itself is
+blocked. The agent signs with every key it has loaded, so reaching it would be
+the same as reading `~/.ssh`. To let sandboxed commands use your agent, set
+`SUPERQODE_SHELL_ENV_ALLOW=SSH_AUTH_SOCK` before you start SuperQode.
+
+### Git
+
+Sandboxed work can stage and commit. It cannot change the parts of a
+repository that make Git run commands, because SuperQode runs Git on the host
+after sandboxed work finishes. In `workspace-write`, sandboxed commands and the
+file tools cannot:
+
+- write the repository's `config` or `config.worktree`, or anything under `hooks`
+- write the same files for submodules under `.git/modules`
+- write the `commondir` and `gitdir` pointer files in the Git directory
+- move, delete or replace the `.git` directory
+- create a `.git` in the workspace root when the workspace has none
+
+What this means in practice:
+
+- **`git config` for repository settings fails.** So do `git remote add`, `git remote set-url`, `git branch --set-upstream-to` and the upstream part of `git push -u`, because each writes `.git/config`. Run these yourself.
+- **`git init` in the workspace root fails.** Run `git init` yourself before you start the session. `git init` in a subdirectory works.
+- **Installing hooks fails.** `pre-commit install`, `husky` and similar tools write under `.git/hooks`. Run them yourself.
+- **Git over SSH fails.** Use an HTTPS remote, or run the fetch or push yourself. HTTPS pushes that depend on the macOS keychain, `~/.git-credentials`, `~/.netrc` or the `gh` login also fail, because those are on the deny-list.
+- **`git config --global` fails.** `~/.gitconfig` is outside the writable roots.
+- **Signed commits fail.** `~/.gnupg` and `~/.ssh` are denied. Commit yourself, or run that session with `danger-full-access`.
+
+SuperQode's own Git calls ignore `core.fsmonitor`, the one setting that runs a
+command on a plain `git status`. This covers a repository that arrives already
+hostile.
+
+**Linux is weaker here.** Bubblewrap protects a path by mounting over it, so it
+can only protect files that already exist when the command starts:
+
+- An existing `config`, `config.worktree` and `hooks` are read-only. A missing `hooks` directory is replaced by an empty read-only one, which can leave an empty `hooks` directory behind.
+- Metadata of submodules that exist when the command starts is protected. Metadata of a submodule the command itself adds is not.
+- A shell command can create a `.git` in a workspace root that has none. The in-process file tools still refuse.
+- A command can create `commondir` or `gitdir` pointer files in an ordinary repository. SuperQode checks for them before the next command and refuses to run until you remove them.
+
+**Treat a workspace an agent has worked in like a checkout of untrusted code
+when you run your own Git in it.** The protections above cover the repository
+the workspace belongs to. A nested repository the agent created in a
+subdirectory carries its own `config` and `hooks`, and your Git will honor them
+if you run it there. Inspect nested repositories before you run Git inside
+them.
+
 ### Fail closed
 
 When the selected mode requires a sandbox and the host has no backend, SuperQode
 refuses to run the command. It does not fall back to running unconfined. The
 refusal message tells you how to proceed:
 
-- **Linux:** install Bubblewrap (`bwrap`) and enable unprivileged user namespaces.
+- **Linux:** install Bubblewrap (`bwrap`) and enable unprivileged user namespaces. SuperQode checks once per process that `bwrap` can create a sandbox. A `bwrap` binary that is installed but cannot create one counts as no backend. This is the usual result inside a container, or on a distribution that restricts unprivileged user namespaces.
 - **macOS:** `sandbox-exec` is built in.
 - **Windows:** there is no backend. Run SuperQode inside WSL, or choose `danger-full-access` explicitly.
 
 To run without isolation, select it yourself with `--sandbox danger-full-access`,
 `:sandbox danger-full-access` or `SUPERQODE_SANDBOX=danger-full-access`.
 
+CI jobs that run inside a container usually have no working `bwrap`. Either
+give the job a runner with unprivileged user namespaces, or set
+`SUPERQODE_SANDBOX=danger-full-access` in the job and rely on the container as
+the boundary.
+
 ### Covered processes and tools
 
 The sandbox and the shell environment policy apply to:
 
-- the shell tool
-- persistent shell (PTY) sessions
-- code search helpers
-- post-edit hooks
-- MCP stdio servers
-- ACP peer agents, which keep access to their own login and state only
-- the RLM kernel
+- the shell tool and persistent shell (PTY) sessions
+- code search helpers, post-edit hooks and linters
+- the shell, search and Python tools of the PiPy and CodeGem harnesses
+- commands a project supplies and SuperQode runs for it, such as harness checks and workflow steps
+- language servers, which also run without network access in every mode
+- MCP stdio servers. See [MCP servers](#mcp-servers)
+- peer agents started through the ACP client, on both protocol versions. See [Peer agents](#peer-agents)
+- the agent under test and the check commands of a benchmark manifest
+- the shell helper of the RLM host kernel. The kernel itself is [not covered](#what-the-sandbox-does-not-cover)
 
-The in-process file, edit and patch tools enforce the same read deny-list and
-the same writable roots. They resolve symlinks first, so a link inside the
-workspace cannot point a read or a write at a denied location.
+The in-process file, edit and patch tools, including the PiPy and CodeGem file
+tools, enforce the same read deny-list, the same writable roots and the same
+protected paths. They resolve symlinks first, so a link inside the workspace
+cannot point a read or a write at a denied location.
+
+### Platform behaviour
+
+**macOS**
+
+- Sandboxed commands cannot start other applications. `open` fails.
+- `launchctl` cannot be run.
+- Keychain services are blocked, as described under [Credential deny-list](#credential-deny-list).
+
+**Linux**
+
+- `/tmp` and `/var/tmp` are shared with the host. A file a sandboxed command writes there is visible outside the sandbox, and the reverse.
+- Each command runs in its own process namespace. Background jobs a command starts (`server &`, `nohup`) are stopped when the command ends. Use the shell tool's background mode or a persistent shell session for a long-running process.
+- A sandboxed command cannot see or signal host processes.
+- A cache or `sandbox.allow_write` directory that does not exist when the command starts is not writable. Create it first.
+- A deny-list entry is hidden only if it exists when the command starts.
 
 ### Shell environment
 
-Model-run commands no longer receive secret-named environment variables.
-Variables whose names contain `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY`, `SECRET`,
-`TOKEN`, `PASSWORD`, `PASSWD`, `CREDENTIAL` or `AUTH` are removed.
-`SSH_AUTH_SOCK` is kept because it is a socket path.
+Model-run commands do not receive secret-named environment variables. A
+variable is removed when its name, in any letter case, contains one of:
+
+- `API_KEY` or `APIKEY`, `ACCESS_KEY` or `ACCESSKEY`, `PRIVATE_KEY` or `PRIVATEKEY`
+- `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`
+- `TOKEN`, unless it is followed by `IZ` (so `TOKENIZERS_PARALLELISM` is kept)
+- `AUTH`, unless it is followed by `OR` (so `GIT_AUTHOR_NAME` and `GIT_AUTHOR_EMAIL` are kept)
+- `KEY` or `KEYS` as a whole word between underscores, such as `STRIPE_KEY` or `KEY_FILE` (so `KEYBOARD_LAYOUT` is kept)
+
+`GIT_CONFIG_KEY_<n>` is kept, because it names a Git setting. `SSH_AUTH_SOCK`
+matches `AUTH` and is removed.
+
+The filter matches names only. It does not inspect values. A secret under a
+name that does not match is passed through. `DATABASE_URL`, `GH_PAT`,
+`SENTRY_DSN`, `PGPASS` and `AUTHORIZATION` are examples that do not match.
+Unset such variables before you start SuperQode. A
+[governance bundle](contextual-policy.md) can keep `filter-secrets` on and deny
+specific tool calls. It cannot add names to the filter.
 
 ```bash
-export SUPERQODE_SHELL_ENV_ALLOW=NPM_TOKEN,DATABASE_PASSWORD   # keep specific names
-export SUPERQODE_SHELL_ENV_POLICY=inherit                      # opt out: pass everything
+export SUPERQODE_SHELL_ENV_ALLOW=NPM_TOKEN,SSH_AUTH_SOCK   # keep specific names
+export SUPERQODE_SHELL_ENV_POLICY=inherit                  # opt out: pass everything
 ```
 
-A governance bundle with `guardrails.shell_env: filter-secrets` keeps filtering
-on even when `SUPERQODE_SHELL_ENV_POLICY=inherit` is set. A bundle cannot loosen
-the policy to `inherit`. See [Policies & Safety](policies.md).
+`inherit` also stops the SSH agent socket from being blocked. A governance
+bundle with `guardrails.shell_env: filter-secrets` keeps filtering on even when
+`SUPERQODE_SHELL_ENV_POLICY=inherit` is set. A bundle cannot loosen the policy
+to `inherit`. See [Policies & Safety](policies.md).
+
+### MCP servers
+
+MCP stdio servers start inside the sandbox, in the mode of the session. When
+the host has no backend the server is not started.
+
+- **Environment.** A server receives the MCP SDK's short default environment (`PATH`, `HOME`, `USER`, `SHELL`, `TERM` and similar) plus the `env` block of its declaration. It does not inherit the rest of your environment.
+- **`${VAR}` references.** In your own configuration (`~/.superqode/mcp.json` or `~/.config/superqode/mcp.json`), `${VAR}` in `env` and `headers` expands from your full environment. In any other source, such as a project's `.superqode/mcp.json`, a harness spec or a file named on the command line, `${VAR}` expands from the secret-filtered environment. A reference to a secret-named variable expands to an empty string and SuperQode reports the variable name. Declare the server in your own `~/.superqode/mcp.json`, or list the variable in `SUPERQODE_SHELL_ENV_ALLOW`.
+- **Working directory.** A `cwd` outside the project in a configuration that is not your own is ignored. The server starts in the project.
+- **Writes.** The server can write to the workspace and the other writable roots. A server that keeps state elsewhere under your home directory needs a `sandbox.allow_write` entry.
+
+Remote MCP servers (HTTP and SSE) run elsewhere and are not sandboxed by
+SuperQode.
+
+### Peer agents
+
+A peer coding agent that SuperQode starts through its ACP client runs inside
+the same sandbox, with three allowances of its own and nothing else:
+
+- its own login path is exempt from the credential deny-list
+- its own state directory is writable
+- its own key variables survive the environment filter
+
+Other agents' logins, `~/.ssh`, cloud credentials and unrelated API keys stay
+out of reach. Network access is always allowed for a peer agent, in
+`read-only` too, because the agent has to reach its model provider. Terminal
+commands an agent asks SuperQode to run get the plain workspace sandbox with no
+per-agent allowance.
+
+| Agent id | Login readable | State writable | Key variables kept |
+| --- | --- | --- | --- |
+| `claude` | `~/.claude/.credentials.json`, macOS keychain | `~/.claude`, `~/.claude.json` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` |
+| `codex` | `~/.codex/auth.json` | `~/.codex` | `OPENAI_API_KEY`, `CODEX_API_KEY` |
+| `gemini` | `~/.gemini/oauth_creds.json` | `~/.gemini` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
+| `grok` | `~/.grok/auth.json` | `~/.grok` | `XAI_API_KEY`, `GROK_CODE_XAI_API_KEY` |
+| `copilot` | `~/.config/github-copilot`, macOS keychain | `~/.copilot` | `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` |
+| `opencode` | none needed | `~/.local/share/opencode`, `~/.local/state/opencode`, `~/.config/opencode` | none |
+| `qwen` | none needed | `~/.qwen` | `DASHSCOPE_API_KEY`, `QWEN_API_KEY` |
+| `cursor` | none needed | `~/.cursor` | `CURSOR_API_KEY` |
+| `droid` | none needed | `~/.factory` | `FACTORY_API_KEY` |
+| `pydantic-coder` | `~/.superqode/auth.json` | `~/.superqode` | none |
+
+An agent whose profile grants the macOS keychain can read every item your
+login keychain releases to it, the same as when you run that agent yourself.
+
+How a launch is identified. A name the project could choose never selects a
+profile. SuperQode tries these in order:
+
+1. **A launch SuperQode vouches for, or one you bound.** SuperQode builds some launches itself from its bundled or your user-level agent definitions. You can also bind an exact command line to an id with `sandbox.acp.<id>.command` in `~/.superqode.yaml`.
+2. **The program that runs.** The program must be a bare name that `PATH` resolves, or an absolute path, to an existing file outside the workspace and outside every directory the sandbox lets work write to, on a command line with no shell syntax. Its name is then matched against the known agents (`claude`, `claude-agent-acp`, `claude-code-acp`, `codex`, `codex-acp`, `gemini`, `grok`, `copilot`, `opencode`, `qwen`, `cursor-agent`, `droid`, `superqode-pydantic-coder`).
+3. **SuperQode's own label for the connection.** For a wrapper launch, the agent identity or subscription vendor from the agent definition is used. It is not honored when the program lives where sandboxed work can write.
+4. **An unknown agent, by program name.** A program that passes the location test in step 2 and is not a launcher gets no built-in allowance. Its name is its id, and your `sandbox.acp.<name>` entries apply.
+5. **Anything else is unidentified.** It runs in the plain workspace sandbox with no allowance, and your `sandbox.acp` entries are not applied either.
+
+`./tools/claude`, `node ./claude`, `python -m claude`, `npx claude` and
+`env X=1 claude` therefore identify nothing by themselves. A program inside the
+workspace or inside a writable package cache is not identified by its name,
+because sandboxed work could have put it there. For such a launch, install the
+agent on `PATH` outside the project, or bind the exact launch command:
+
+```yaml
+# ~/.superqode.yaml
+sandbox:
+  acp:
+    my-agent:
+      command: "npx -y my-agent acp"   # the exact launch command, for a wrapper launch
+      allow_read: [~/.my-agent/auth.json]
+      allow_write: [~/.my-agent]
+      env: [MY_AGENT_API_KEY]
+```
+
+The id is the one in the table for a known agent. For an unknown agent it is
+the program name, or the name you choose when you bind a `command`. You can add
+to an agent's allowances, never remove from them, and a project file cannot set
+them. When an agent fails to start, the startup message names the id and the
+variables that were withheld.
+
+Paths must be absolute or start with `~`. `allow_read` lifts a deny-list entry
+only when it names that entry exactly, for example `~/.config/gh` and not a
+file inside it. On Linux a state directory must exist before the agent starts:
+create it, or sign in to the agent once outside SuperQode.
 
 ### Check the active sandbox
 
@@ -158,15 +357,49 @@ superqode sandbox doctor
 In the TUI, `:sandbox` shows the mode, the backend and whether commands are
 confined. See [Sandbox Commands](../cli-reference/sandbox-commands.md).
 
-### Known limits
+### What the sandbox does not cover
 
-- **The deny-list is practical, not complete.** It covers well-known credential stores. It does not find every secret on disk. `~/.npmrc` is deliberately readable because npm fails without it. Add it, and any other private path, under `sandbox.deny_read`.
-- **Git over SSH does not work from sandboxed commands,** because `~/.ssh` is denied. Use HTTPS remotes, or run that operation with `danger-full-access`.
-- **The macOS keychain is reachable through the system `security` service** even though the keychain files under `~/Library/Keychains` are denied. This is a known gap under review.
-- **Direct network access is allowed in `workspace-write`.** Network egress filtering through a host allow-list is planned and is not in this release. A sandboxed command can send any data it is able to read to any host.
-- **A container mode is planned** and is not in this release.
-- **`sandbox-exec` is deprecated by Apple.** It is still the mechanism SuperQode uses on macOS.
+- **Vendor agent CLIs and SDK runtimes launched outside the ACP client.** Claude Code, Codex, Gemini CLI, Grok, Antigravity, Devin, OpenCode, Muse and similar routes that SuperQode starts through their own CLI or SDK runner run with the vendor's controls and are not confined by SuperQode. This includes vendor CLIs used as quorum reviewers.
+- **The RLM host kernel.** The `host` kernel profile runs model-written Python inside the SuperQode process, with your full user access. Only its shell helper is confined. Use the `docker` or `monty` kernel profile for isolation. See [RLM](rlm.md).
+- **Windows.** There is no backend. Commands are refused until you choose `danger-full-access`, and then nothing on this page applies.
+- **Network egress.** Direct network access is unrestricted in `workspace-write` in this release. A sandboxed command can send anything it can read to any host. An allow-list proxy is planned. `sandbox.network.allow` is recorded and not enforced.
+- **Package caches are writable.** `~/.cache`, `~/.npm`, `~/Library/Caches`, `~/.cargo/registry`, `~/.cargo/git` and `~/go/pkg` can be changed by sandboxed work so that installs and builds work. Code cached there, such as `npx` packages and pre-commit hook environments, runs later outside the sandbox.
+- **`~/.npmrc` is readable.** npm fails without it, and it often holds a registry token. Add it under `sandbox.deny_read` if yours does.
+- **Secrets inside the workspace.** A `.env` file or any other secret in the project is readable. The deny-list covers well-known credential stores under your home directory. It does not find every secret on disk. Add private paths under `sandbox.deny_read`.
+- **Secrets in environment variables whose names do not match the filter.** See [Shell environment](#shell-environment).
+- **The Linux Secret Service.** The keyring files under `~/.local/share/keyrings` are denied. The D-Bus session bus is not blocked, so an unlocked GNOME Keyring or KWallet may still answer a sandboxed command.
+- **Git metadata on Linux, and nested repositories on every platform.** See [Git](#git).
+- **Installers and commands you trigger.** `superqode agents install`, runtime setup steps and anything you type yourself, including `!` commands in the TUI, run with your full user access.
+- **Remote harnesses and remote MCP servers.** They run under the remote server's controls.
+- **`sandbox-exec` is deprecated by Apple.** It is still the mechanism SuperQode uses on macOS. A container mode is planned and is not in this release.
 - **`danger-full-access` removes every limit on this page.**
+
+### Common failures and fixes
+
+Each of these is the sandbox working as designed. Choose the narrowest fix:
+add a directory under `sandbox.allow_write` in `~/.superqode.yaml`, run the
+step yourself in your own terminal, or start that one session with
+`--sandbox danger-full-access`. A wide `allow_write` entry weakens the sandbox.
+A directory of executables on your `PATH`, such as `~/.cargo/bin`, lets
+sandboxed work replace programs you run later.
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Gradle, Android or Xcode builds fail to write | `~/.gradle`, `~/.android` and `~/Library/Developer` are outside the writable roots | Add the ones you need to `sandbox.allow_write` |
+| `cargo install`, `rustup`, `uv tool install`, a `pnpm` store or Homebrew fails | They write to `~/.cargo/bin`, `~/.rustup`, `~/.local`, the pnpm store or the Homebrew prefix | Run the install yourself, or add the directory to `sandbox.allow_write` |
+| `git config`, `git remote add` or `git push -u` fails | Repository `config` is protected | Run it yourself |
+| `git config --global` fails | `~/.gitconfig` is outside the writable roots | Run it yourself |
+| `git init` fails in the project root | Sandboxed work cannot create the workspace's `.git` | Run `git init` yourself before the session |
+| `git worktree add ../x` fails | The target is outside the workspace | Run it yourself, or add the parent directory to `sandbox.allow_write` |
+| `git push` or `git fetch` over SSH fails | `~/.ssh` is denied and the SSH agent is withheld | Use an HTTPS remote, push yourself, or set `SUPERQODE_SHELL_ENV_ALLOW=SSH_AUTH_SOCK` |
+| Signed commits fail | `~/.gnupg` and `~/.ssh` are denied | Commit yourself, or use `--sandbox danger-full-access` for that session |
+| `aws`, `gcloud`, `kubectl` or `gh` reports that it is not logged in | Their login files are on the deny-list and their token variables are filtered | Run the step yourself, pass one named variable with `SUPERQODE_SHELL_ENV_ALLOW`, or use `--sandbox danger-full-access` for that session |
+| `security` or a keychain-backed login fails on macOS | Keychain services are blocked | Run the step yourself |
+| `open` or `launchctl` fails on macOS | Sandboxed commands cannot start other applications or launchd jobs | Run it yourself |
+| A language server cannot download a toolchain or dependencies | Language servers run without network access | Run the download yourself once, then restart the session |
+| A background process disappears on Linux | Background jobs end with the command that started them | Use the shell tool's background mode or a persistent shell session |
+| An MCP server starts without its token | `${VAR}` for a secret-named variable is withheld from project configuration | Declare the server in `~/.superqode/mcp.json`, or list the variable in `SUPERQODE_SHELL_ENV_ALLOW` |
+| A peer agent cannot sign in | It has no profile, keeps its login somewhere else, or was started through a wrapper that does not identify it | Add `sandbox.acp.<id>` entries. For a wrapper launch, also set `sandbox.acp.<id>.command` to the exact launch command |
 
 ## File conflicts
 
@@ -222,7 +455,7 @@ Do not assume that secrets, network access, paths outside the repository or
 privileged operations are universally blocked. Those guarantees require an
 execution boundary that actually enforces them. The [OS sandbox](#os-sandbox)
 is that boundary for processes SuperQode starts locally, within its
-[known limits](#known-limits). A vendor runtime or a remote harness applies its
+[stated limits](#what-the-sandbox-does-not-cover). A vendor runtime or a remote harness applies its
 own controls. The headless opt-in for pure
 permission routes remains required where configured. Selecting a model provider
 does not replace the selected harness's execution policy.

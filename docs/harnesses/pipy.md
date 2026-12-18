@@ -57,7 +57,8 @@ flowchart TD
 - **Cancellation:** `AbortController` / `AbortSignal` (`src/superqode/pipy/signals.py`) wired through `PiPyHarnessProtocolAdapter.cancel()`.
 
 ### Permission & Sandbox Model
-- **Pure Host Permissions (`src/superqode/pipy/permissions.py`):** `PURE_PI_PERMISSIONS` runs tools with host process permissions (`supports_approvals=False`, `supports_sandbox=False`), matching `pi`.
+- **No Approvals (`src/superqode/pipy/permissions.py`):** PiPy has no approval prompts, permission manager or execution policy (`supports_approvals=False`), matching `pi`. The backend still reports `supports_sandbox=False`, which means it cannot run on a container or cloud sandbox backend.
+- **OS Sandbox:** The `bash` and search tools start processes through `superqode.sandbox.spawn`, and the file tools call `confine_read` / `confine_write` (`src/superqode/pipy/tools/paths.py`). The default `workspace-write` [OS sandbox](../advanced/safety-permissions.md#os-sandbox) therefore applies to PiPy tools. `sandbox: none` in the spec selects local execution; it does not disable the OS sandbox.
 - **Hosted Contextual Governance (`src/superqode/harness/pipy_governance.py`):** `guard_pipy_tools()` wraps every `AgentTool` in `_GovernedAgentTool`, blocking model-supplied secret headers (`block_model_credentials`) and evaluating active contextual policies on both `tool_call` and `tool_result` before recovery commits outputs.
 
 ---

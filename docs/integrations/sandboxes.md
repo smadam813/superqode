@@ -11,13 +11,16 @@ integrations.
 
 ## Local OS sandbox (default)
 
-The local OS sandbox is on by default. Commands and tools that a model starts
-run in `workspace-write` mode through macOS Seatbelt (`sandbox-exec`) or Linux
-Bubblewrap (`bwrap`).
+The local OS sandbox is on by default. Commands and tools that SuperQode's
+native harnesses start for a model run in `workspace-write` mode through macOS
+Seatbelt (`sandbox-exec`) or Linux Bubblewrap (`bwrap`). MCP stdio servers and
+peer agents started through the ACP client run inside it too. Vendor agent CLIs
+and SDK runtimes that SuperQode launches any other way are not confined. See
+[What the sandbox does not cover](../advanced/safety-permissions.md#what-the-sandbox-does-not-cover).
 
 | Mode | Behaviour |
 | --- | --- |
-| `workspace-write` (default) | Reads anywhere except a deny-list of credential locations. Writes only to the workspace, temporary directories, package caches and your `sandbox.allow_write` paths. Direct network is allowed in this release. |
+| `workspace-write` (default) | Reads anywhere except a deny-list of credential locations, which includes `~/.ssh` and the macOS keychain. The SSH agent is withheld. Writes only to the workspace, temporary directories, package caches and your `sandbox.allow_write` paths. Repository Git `config` and `hooks` and your SuperQode configuration are never writable. Direct network is allowed in this release. |
 | `read-only` | Same reads. No workspace writes and no network. |
 | `danger-full-access` (alias `off`) | No sandbox. You must choose it explicitly. |
 
@@ -29,18 +32,21 @@ add `deny_read` paths. They cannot loosen it.
 !!! warning "Breaking change: no backend means no commands"
     SuperQode fails closed. On a host without a backend, model-issued commands
     are refused with a message that explains how to proceed. Linux needs
-    `bwrap` and unprivileged user namespaces. Windows has no backend at all:
-    choose `danger-full-access` explicitly, or use WSL.
+    `bwrap` and unprivileged user namespaces. A `bwrap` that is installed but
+    cannot create a sandbox, which is common inside containers, counts as no
+    backend. Windows has no backend at all: choose `danger-full-access`
+    explicitly, or use WSL.
 
 | Platform | Backend | Requirement |
 | --- | --- | --- |
-| macOS | Seatbelt (`sandbox-exec`) | Built in. Apple has deprecated `sandbox-exec`; it is still the mechanism used. |
-| Linux | Bubblewrap (`bwrap`) | Install `bwrap` and enable unprivileged user namespaces. |
+| macOS | Seatbelt (`sandbox-exec`) | Built in. Apple has deprecated `sandbox-exec`; it is still the mechanism used. Sandboxed commands cannot reach the keychain, start other applications (`open`) or run `launchctl`. |
+| Linux | Bubblewrap (`bwrap`) | Install `bwrap` and enable unprivileged user namespaces. SuperQode probes once that `bwrap` can create a sandbox. `/tmp` and `/var/tmp` are shared with the host, background jobs end with the command that started them, and Git metadata protection is weaker than on macOS. |
 | Windows | None | Use WSL, or choose `danger-full-access`. |
 
 Network egress filtering through a host allow-list and a container mode are
 planned. Neither is in this release. Read the full reference, including the
-credential deny-list and the known limits, in
+credential deny-list, the Git rules, the per-agent profiles for peer agents,
+the list of what is not covered and the common failures with their fixes, in
 [Safety and Permissions](../advanced/safety-permissions.md#os-sandbox).
 
 ## Core and popular backends

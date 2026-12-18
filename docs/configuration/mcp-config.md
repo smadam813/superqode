@@ -91,6 +91,15 @@ directories are resolved when configuration is loaded. Stdio servers default to
 the harness working directory. `${NAME}` references are substituted in environment
 values and HTTP headers; commands are not shell-expanded.
 
+Stdio servers start inside the [OS sandbox](../advanced/safety-permissions.md#mcp-servers) and trust depends
+on where a declaration comes from:
+
+- A stdio server receives the MCP SDK's default environment (`PATH`, `HOME` and similar) plus its declared `env`. It does not inherit the rest of your environment, so every variable a server needs must be declared.
+- In your own files (`~/.config/superqode/mcp.json` and `~/.superqode/mcp.json`), `${NAME}` expands from your full environment.
+- In any other source (the project's `.superqode/mcp.json`, harness entries, an explicit file), `${NAME}` expands from the secret-filtered environment. A secret-named variable such as `${GITHUB_TOKEN}` expands to an empty string and SuperQode warns with the variable name. Move that server to `~/.superqode/mcp.json`, or list the variable in `SUPERQODE_SHELL_ENV_ALLOW`.
+- A `cwd` outside the project is honored only in your own files. Elsewhere it is ignored and the server starts in the project.
+- When the host has no sandbox backend, stdio servers are not started.
+
 Set `runtime.config.mcp_config: false` for inline-only harness configuration,
 or set it to a file path to use one explicit JSON file plus inline overrides.
 Relative paths resolve against the harness working directory. This resolver is
@@ -382,7 +391,7 @@ mcp_servers:
 
 **Variable Resolution:**
 
-- `${VAR_NAME}`: Reads from environment
+- `${VAR_NAME}`: Reads from environment. In configuration outside your own `~/.superqode/mcp.json`, secret-named variables are withheld and expand to an empty string
 - Default values: `${VAR_NAME:-default}` (not supported, use explicit env vars)
 
 ---

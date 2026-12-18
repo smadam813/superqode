@@ -114,7 +114,7 @@ superqode harness init my-coder -t qwen-coding
 | `rlm-selective` | Experimental RLM with branch-scoped stored observations |
 | `rlm-docker` | RLM kernel inside a Docker container with networking disabled |
 | `rlm-monty` | RLM kernel on Monty, with no filesystem, subprocess, or network access |
-| `pipy` | Event-first loop, parallel tools, session tree, pure host permissions |
+| `pipy` | Event-first loop, parallel tools, session tree, no approval prompts |
 | `benchmark-coding` | Autonomous headless benchmark work in an external sandbox |
 | `coding` | Any model (generic full coding agent) |
 | `no-tool` | Model-only reasoning/review, no tools |

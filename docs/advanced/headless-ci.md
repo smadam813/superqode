@@ -73,6 +73,14 @@ superqode -p --sandbox git-worktree "upgrade all dependencies and fix breakage"
 
 The run executes in a disposable git worktree; your checkout is untouched and the worktree is cleaned up afterward. Combine with an [exec policy](policies.md) for belt-and-braces CI safety.
 
+`git-worktree` is a capability profile. The [OS sandbox](safety-permissions.md#os-sandbox)
+is a separate layer and stays in its default `workspace-write` mode. In CI this
+has three consequences:
+
+- A job that runs inside a container usually cannot create a Bubblewrap sandbox, so model-issued commands are refused. Use a runner that allows unprivileged user namespaces, or set `SUPERQODE_SANDBOX=danger-full-access` and treat the container as the boundary.
+- Secret-named variables, such as `GITHUB_TOKEN`, are not passed to model-run commands. List the ones a command needs in `SUPERQODE_SHELL_ENV_ALLOW`.
+- Git over SSH, `git remote add` and `git push -u` fail from sandboxed commands. Do the push in a later job step.
+
 ## Recipe: a nightly autonomous fix bot
 
 ```bash
