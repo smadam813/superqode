@@ -146,11 +146,18 @@ def _reap_exited() -> None:
                 del _sessions[sid]
 
 
-def _spawn(command: str, cwd: Path) -> _Session:
-    from .env_policy import build_shell_env
+def _spawn(command: str, cwd: Path, workspace: Optional[Path] = None) -> _Session:
+    """Start *command* in a PTY through the shared sandboxed spawn path.
+
+    Raises ``SandboxUnavailable`` when the isolation policy needs an OS
+    sandbox this host cannot provide; nothing runs and no PTY is left open.
+    """
+    from superqode.sandbox.spawn import sandboxed_popen, spawn_env
 
     session_id = uuid.uuid4().hex[:8]
-    env = build_shell_env()
+    # The helper filters ``env`` again, which is harmless; building it here
+    # lets TERM default without overriding a value the user already has.
+    env = spawn_env()
     if env is None:
         env = dict(os.environ)
     env.setdefault("TERM", "dumb")  # discourage full-screen redraws in REPLs
@@ -160,26 +167,30 @@ def _spawn(command: str, cwd: Path) -> _Session:
         import pty
 
         master_fd, slave_fd = pty.openpty()
-        process = subprocess.Popen(
-            command,
-            shell=True,
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            cwd=str(cwd),
-            env=env,
-            start_new_session=True,
-            close_fds=True,
-        )
-        os.close(slave_fd)
+        try:
+            process = sandboxed_popen(
+                command,
+                cwd,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=env,
+                workspace=workspace,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except BaseException:
+            os.close(master_fd)
+            raise
+        finally:
+            os.close(slave_fd)
     else:  # pragma: no cover - windows fallback
-        process = subprocess.Popen(
+        process = sandboxed_popen(
             command,
-            shell=True,
+            cwd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            cwd=str(cwd),
             env=env,
         )
 
@@ -365,7 +376,18 @@ class ShellSessionTool(Tool):
                 error=f"Too many live sessions ({MAX_SESSIONS}). Kill one first (action=list / action=kill).",
             )
 
-        session = _spawn(command, cwd)
+        from superqode.sandbox.policy import SandboxUnavailable
+
+        try:
+            session = _spawn(command, cwd, ctx.working_directory)
+        except SandboxUnavailable as e:
+            # Fail closed: nothing was started. The message says how to fix it.
+            return ToolResult(
+                success=False,
+                output="",
+                error=str(e),
+                metadata={"blocked_by": "sandbox", "command": command},
+            )
         with _sessions_lock:
             _sessions[session.session_id] = session
 

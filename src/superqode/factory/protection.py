@@ -17,6 +17,8 @@ import re
 import subprocess
 import tempfile
 
+from superqode.sandbox.secret_paths import PUSH_CREDENTIAL_PATHS
+
 PROTECTED_DIRECTORY = ".superqode/evaluators"
 FLAG_KINDS = ("factory_protected_access", "factory_protected_write")
 
@@ -93,15 +95,9 @@ _WORKER_GIT_ENV = {
 #: User-level credential stores a worker sandbox must not expose, especially
 #: when the task policy permits network access. Environment stripping alone
 #: cannot remove keys stored on disk.
-WORKER_CREDENTIAL_PATHS = (
-    ".ssh",
-    ".git-credentials",
-    ".netrc",
-    ".config/gh",
-    ".config/glab-cli",
-    ".config/gitea",
-    ".config/hub",
-)
+#: The list itself lives in ``superqode.sandbox.secret_paths`` so the
+#: interactive sandbox and Factory workers share one definition.
+WORKER_CREDENTIAL_PATHS = PUSH_CREDENTIAL_PATHS
 
 
 def worker_credential_paths(home=None):

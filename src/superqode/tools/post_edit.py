@@ -25,6 +25,9 @@ import shutil
 from pathlib import Path
 from typing import List
 
+from superqode.sandbox.policy import SandboxUnavailable
+from superqode.sandbox.spawn import sandboxed_exec
+
 from .base import ToolResult
 
 _MAX_FINDINGS = 15
@@ -58,11 +61,14 @@ def _arg(path: Path, cwd: Path) -> str:
 
 
 async def _run(args: List[str], cwd: Path) -> tuple[int, str, str]:
-    proc = await asyncio.create_subprocess_exec(
-        *args,
+    # Checkers and formatters run code chosen by the repository (ruff/eslint
+    # configs and plugins), so they are confined like any other spawn. Raises
+    # SandboxUnavailable when that is not possible; callers report it.
+    proc = await sandboxed_exec(
+        args,
+        cwd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        cwd=str(cwd),
     )
     out, err = await asyncio.wait_for(proc.communicate(), timeout=_TIMEOUT_SECONDS)
     return (
@@ -86,6 +92,8 @@ async def _check_python(file_path: Path, cwd: Path) -> List[str]:
             lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
             # ruff concise lines look like: path:line:col: CODE message
             return [ln for ln in lines if ":" in ln][:_MAX_FINDINGS]
+        except SandboxUnavailable:
+            raise
         except Exception:
             pass
     # Syntax-only fallback.
@@ -94,6 +102,8 @@ async def _check_python(file_path: Path, cwd: Path) -> List[str]:
         if code != 0:
             msg = err.strip().splitlines()
             return [m for m in msg if m.strip()][:_MAX_FINDINGS]
+    except SandboxUnavailable:
+        raise
     except Exception:
         pass
     return []
@@ -107,6 +117,8 @@ async def _check_js_ts(file_path: Path, cwd: Path) -> List[str]:
         _, out, _ = await _run(["eslint", _arg(file_path, cwd), "--format", "compact"], cwd)
         lines = [ln.strip() for ln in out.splitlines() if ": line " in ln or "error" in ln.lower()]
         return lines[:_MAX_FINDINGS]
+    except SandboxUnavailable:
+        raise
     except Exception:
         return []
 
@@ -119,6 +131,8 @@ async def _check_go(file_path: Path, cwd: Path) -> List[str]:
         code, _, err = await _run(["gofmt", "-e", _arg(file_path, cwd)], cwd)
         if code != 0 and err.strip():
             return [ln.strip() for ln in err.splitlines() if ln.strip()][:_MAX_FINDINGS]
+    except SandboxUnavailable:
+        raise
     except Exception:
         pass
     return []
@@ -179,6 +193,8 @@ async def _format_file(file_path: Path, cwd: Path) -> bool:
             if shutil.which("prettier"):
                 await _run(["prettier", "--write", str(file_path)], cwd)
                 return True
+    except SandboxUnavailable:
+        raise
     except Exception:
         return False
     return False
@@ -190,6 +206,8 @@ async def _diagnose(file_path: Path, cwd: Path) -> List[str]:
         return []
     try:
         return await checker(file_path, cwd)
+    except SandboxUnavailable:
+        raise
     except asyncio.TimeoutError:
         return []
     except Exception:
@@ -201,6 +219,11 @@ async def verify_edit(result: ToolResult, file_path: Path, ctx) -> ToolResult:
 
     Returns the (possibly mutated) result. Failures and unsupported file types
     pass through untouched. Errors here never break the edit itself.
+
+    Formatters and checkers are spawned under the isolation policy. When no OS
+    sandbox is available they are not run at all: the edit stands, and the
+    result says the checks were skipped and why, so a clean-looking result is
+    never mistaken for a verified one.
     """
     if not getattr(result, "success", False):
         return result
@@ -216,8 +239,12 @@ async def verify_edit(result: ToolResult, file_path: Path, ctx) -> ToolResult:
             return result
 
         formatted = False
+        skipped: List[str] = []
         if _format_enabled():
-            formatted = await _format_file(path, cwd)
+            try:
+                formatted = await _format_file(path, cwd)
+            except SandboxUnavailable as exc:
+                skipped.append(f"Auto-format was not run: {exc}")
             if formatted:
                 from .file_tracking import record_file_read
 
@@ -225,7 +252,12 @@ async def verify_edit(result: ToolResult, file_path: Path, ctx) -> ToolResult:
                     getattr(ctx, "session_id", "") or "", str(path), path.stat().st_mtime
                 )
 
-        findings = await _diagnose(path, cwd) if _diagnostics_enabled() else []
+        findings: List[str] = []
+        if _diagnostics_enabled():
+            try:
+                findings = await _diagnose(path, cwd)
+            except SandboxUnavailable as exc:
+                skipped.append(f"Post-edit checks were not run: {exc}")
 
         extra_parts: List[str] = []
         if formatted:
@@ -235,12 +267,17 @@ async def verify_edit(result: ToolResult, file_path: Path, ctx) -> ToolResult:
             block.extend(f"  {f}" for f in findings)
             block.append("If your change caused these, fix them before continuing.")
             extra_parts.append("\n".join(block))
+        if skipped:
+            # The file was written; only the follow-up hook did not happen.
+            extra_parts.append("\n".join(dict.fromkeys(skipped)))
 
         if extra_parts:
             result.output = (result.output or "") + "\n\n" + "\n\n".join(extra_parts)
             meta = dict(getattr(result, "metadata", None) or {})
             meta["post_edit_findings"] = len(findings)
             meta["post_edit_formatted"] = formatted
+            if skipped:
+                meta["post_edit_skipped"] = "sandbox-unavailable"
             result.metadata = meta
     except Exception:
         # Verification is best-effort; never fail the underlying edit.

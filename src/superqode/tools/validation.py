@@ -9,8 +9,42 @@ from pathlib import Path
 import os
 from typing import List, Optional, Sequence
 
+from superqode.sandbox.policy import SandboxViolation, confine_read, confine_write
+
 
 SEARCH_ROOTS_ENV = "SUPERQODE_SEARCH_ROOTS"
+
+ACCESS_READ = "read"
+ACCESS_WRITE = "write"
+
+
+class SandboxPathError(SandboxViolation, ValueError):
+    """The isolation policy refused a tool path.
+
+    Still a :class:`SandboxViolation` (a ``PermissionError``), and also a
+    ``ValueError`` so every existing ``except ValueError`` around the path
+    validators turns it into a failed tool result instead of a crash. The
+    message is the policy's own, which tells the user how to widen access.
+    """
+
+
+def confine_tool_access(path: Path, working_directory: Path, access: str = ACCESS_WRITE) -> None:
+    """Apply the isolation policy to a path a tool is about to touch.
+
+    ``read`` refuses the credential deny-list; ``write`` additionally confines
+    the target to the policy's writable roots. Symlinks are resolved by the
+    policy, so a link inside the workspace cannot redirect the access. Anything
+    other than an explicit ``read`` is treated as a write.
+    """
+    try:
+        if access == ACCESS_READ:
+            confine_read(path, working_directory)
+        else:
+            confine_write(path, working_directory)
+    except SandboxPathError:
+        raise
+    except SandboxViolation as violation:
+        raise SandboxPathError(str(violation)) from None
 
 
 def get_configured_search_roots() -> List[Path]:
@@ -54,7 +88,26 @@ def get_configured_search_roots() -> List[Path]:
     return roots
 
 
-def validate_path_in_working_directory(path: str, working_directory: Path) -> Path:
+def validate_path_in_working_directory(
+    path: str, working_directory: Path, access: str = ACCESS_WRITE
+) -> Path:
+    """Validate that a path stays within working_directory and the sandbox policy.
+
+    ``access`` selects the isolation-policy check applied to the accepted path.
+    The default is ``"write"`` (the strict one), so a caller that forgets to say
+    what it does is confined as a writer; read-only callers pass ``"read"``.
+
+    Raises:
+        ValueError: If the path escapes working_directory. A policy refusal is
+            a :class:`SandboxPathError` (both ``ValueError`` and
+            ``SandboxViolation``).
+    """
+    validated = _validate_in_working_directory(path, working_directory)
+    confine_tool_access(validated, working_directory, access)
+    return validated
+
+
+def _validate_in_working_directory(path: str, working_directory: Path) -> Path:
     """Validate that a path stays within working_directory.
 
     This function prevents directory traversal attacks by ensuring that:
@@ -137,9 +190,20 @@ def validate_path_in_search_scope(
 
     candidate = Path(path).expanduser()
     confine_tool_path(candidate if candidate.is_absolute() else working_directory / candidate)
+    validated = _validate_in_search_scope(path, working_directory, search_roots)
+    # Search roots widen where reads may go; the credential deny-list still applies.
+    confine_tool_access(validated, working_directory, ACCESS_READ)
+    return validated
+
+
+def _validate_in_search_scope(
+    path: str,
+    working_directory: Path,
+    search_roots: Optional[Sequence[Path]] = None,
+) -> Path:
     # Inside the working directory? Keep the existing behavior verbatim.
     try:
-        return validate_path_in_working_directory(path, working_directory)
+        return _validate_in_working_directory(path, working_directory)
     except ValueError:
         pass
 
@@ -159,7 +223,7 @@ def validate_path_in_search_scope(
         pass
     if not roots:
         # No extra roots configured — re-raise the original, clearer error.
-        return validate_path_in_working_directory(path, working_directory)
+        return _validate_in_working_directory(path, working_directory)
 
     input_path = Path(path)
     # Search roots are addressed by absolute path (search tools emit absolute
@@ -201,4 +265,6 @@ def validate_working_dir_parameter(working_dir: Optional[str], ctx_working_direc
     if working_dir is None:
         return ctx_working_directory.resolve()
 
-    return validate_path_in_working_directory(working_dir, ctx_working_directory)
+    # A shell working directory is not itself a write; the OS sandbox confines
+    # what the command does there.
+    return validate_path_in_working_directory(working_dir, ctx_working_directory, ACCESS_READ)

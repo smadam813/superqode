@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..tools.base import Tool, ToolResult, ToolContext
+from ..tools.validation import confine_tool_access
 from ..skills import SkillsLoader, Skill, get_skills_loader
 
 
@@ -358,6 +359,7 @@ Example:
         )
 
         try:
+            confine_tool_access(skill_path, ctx.working_directory)
             skill_path.parent.mkdir(parents=True, exist_ok=True)
             skill_path.write_text(document, encoding="utf-8")
         except Exception as exc:

@@ -16,6 +16,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from superqode.sandbox.policy import SandboxUnavailable, SandboxViolation, confine_read
+from superqode.sandbox.spawn import sandboxed_exec
+
 from .base import Tool, ToolResult, ToolContext
 from .validation import get_configured_search_roots, validate_path_in_search_scope
 
@@ -51,7 +54,43 @@ def _dedupe_roots(roots: List[Path]) -> List[Path]:
     return out
 
 
+def _denied_search_root(paths: List[Path], ctx: ToolContext) -> Optional[str]:
+    """The isolation policy's refusal for the first denied root in *paths*, if any.
+
+    Search tools read files in this process as well as through ripgrep, so the
+    credential deny-list is checked here, before anything is opened or spawned.
+    """
+    for path in paths:
+        try:
+            confine_read(path, ctx.working_directory)
+        except SandboxViolation as exc:
+            return str(exc)
+    return None
+
+
+def _unavailable(exc: SandboxUnavailable) -> ToolResult:
+    """A search could not be confined: report it, never run it unconfined."""
+    return ToolResult(success=False, output="", error=str(exc))
+
+
 def resolve_search_targets(
+    path_arg: Optional[str], all_repos: bool, ctx: ToolContext
+) -> Tuple[List[Path], Optional[str], bool]:
+    """Resolve a search request into roots the isolation policy lets us read.
+
+    See :func:`_resolve_search_scope` for the scoping rules. A root inside a
+    protected credential location (``~/.ssh`` ...) is refused here.
+    """
+    targets, error, multi = _resolve_search_scope(path_arg, all_repos, ctx)
+    if error:
+        return targets, error, multi
+    denied = _denied_search_root(targets, ctx)
+    if denied:
+        return [], denied, False
+    return targets, None, multi
+
+
+def _resolve_search_scope(
     path_arg: Optional[str], all_repos: bool, ctx: ToolContext
 ) -> Tuple[List[Path], Optional[str], bool]:
     """Resolve a search request into concrete root directories/files.
@@ -206,6 +245,8 @@ class GrepTool(Tool):
                     rg_path, pattern, targets, include, case_sensitive, ctx, multi
                 )
             return await self._run_grep(pattern, targets, include, case_sensitive, ctx, multi)
+        except SandboxUnavailable as e:
+            return _unavailable(e)
         except asyncio.TimeoutError:
             return ToolResult(success=False, output="", error="Search timed out")
         except Exception as e:
@@ -286,11 +327,11 @@ class GrepTool(Tool):
         args = self._build_rg_args(rg_path, pattern, targets, include, case_sensitive)
         cwd = Path(ctx.working_directory).resolve()
 
-        proc = await asyncio.create_subprocess_exec(
-            *args,
+        proc = await sandboxed_exec(
+            args,
+            ctx.working_directory,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            cwd=str(ctx.working_directory),
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
         code = proc.returncode
@@ -353,11 +394,11 @@ class GrepTool(Tool):
         args += [str(p) for p in targets]
         cwd = Path(ctx.working_directory).resolve()
 
-        proc = await asyncio.create_subprocess_exec(
-            *args,
+        proc = await sandboxed_exec(
+            args,
+            ctx.working_directory,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            cwd=str(ctx.working_directory),
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
         code = proc.returncode
@@ -453,6 +494,8 @@ class GlobTool(Tool):
                 result = await self._run_rg_files(rg_path, pattern, targets, ctx, multi)
                 if result is not None:
                     return result
+            except SandboxUnavailable as e:
+                return _unavailable(e)
             except Exception:
                 pass  # fall through to the pathlib implementation
 
@@ -514,11 +557,11 @@ class GlobTool(Tool):
         """List files matching a glob via `rg --files` across one or more roots."""
         args = [rg_path, "--no-config", "--files", "--glob", pattern]
         args += [str(p) for p in targets]
-        proc = await asyncio.create_subprocess_exec(
-            *args,
+        proc = await sandboxed_exec(
+            args,
+            ctx.working_directory,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            cwd=str(ctx.working_directory),
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
         code = proc.returncode
@@ -697,6 +740,10 @@ class CodeSearchTool(Tool):
         except ValueError as e:
             return ToolResult(success=False, output="", error=str(e))
 
+        denied = _denied_search_root([search_path], ctx)
+        if denied:
+            return ToolResult(success=False, output="", error=denied)
+
         if not search_path.exists():
             return ToolResult(success=False, output="", error=f"Path not found: {path}")
 
@@ -722,6 +769,8 @@ class CodeSearchTool(Tool):
 
             return self._format_results(results, query, kind)
 
+        except SandboxUnavailable as e:
+            return _unavailable(e)
         except Exception as e:
             return ToolResult(success=False, output="", error=f"Search error: {str(e)}")
 
@@ -799,7 +848,10 @@ class CodeSearchTool(Tool):
         # Use ripgrep for fast search
         rg_path = shutil.which("rg")
         if rg_path:
-            cmd = f"rg -n --no-heading '\\b{query}\\b'"
+            # argv, never a shell: the query comes from the model. It is matched
+            # as a literal whole word (-F -w), not interpolated into a regex or
+            # a command line, and "--" stops it being read as an option.
+            cmd = [rg_path, "-n", "--no-heading", "-F", "-w"]
             if language:
                 ext_map = {
                     "python": "py",
@@ -809,15 +861,15 @@ class CodeSearchTool(Tool):
                     "rust": "rs",
                 }
                 if language in ext_map:
-                    cmd += f" -t {ext_map[language]}"
-            cmd += f" '{path}'"
+                    cmd += ["-t", ext_map[language]]
+            cmd += ["--", query, str(path)]
 
             try:
-                process = await asyncio.create_subprocess_shell(
+                process = await sandboxed_exec(
                     cmd,
+                    ctx.working_directory,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                    cwd=str(ctx.working_directory),
                 )
 
                 stdout, _ = await asyncio.wait_for(process.communicate(), timeout=30)
@@ -842,6 +894,8 @@ class CodeSearchTool(Tool):
                             except ValueError:
                                 continue
 
+            except SandboxUnavailable:
+                raise
             except Exception:
                 pass
 
@@ -1001,8 +1055,15 @@ class RepoSearchTool(Tool):
         except ValueError as e:
             return ToolResult(success=False, output="", error=str(e))
 
-        file_matches = await self._search_files(query, search_path, ctx, include, limit)
-        content_matches = await self._search_content(query, search_path, ctx, include, limit)
+        denied = _denied_search_root([search_path], ctx)
+        if denied:
+            return ToolResult(success=False, output="", error=denied)
+
+        try:
+            file_matches = await self._search_files(query, search_path, ctx, include, limit)
+            content_matches = await self._search_content(query, search_path, ctx, include, limit)
+        except SandboxUnavailable as e:
+            return _unavailable(e)
         symbol_result = await CodeSearchTool().execute(
             {"query": query, "kind": "symbol", "path": str(search_path)}, ctx
         )
@@ -1047,11 +1108,11 @@ class RepoSearchTool(Tool):
             command = [rg_path, "--files", str(path)]
             if include:
                 command.extend(["-g", include])
-            process = await asyncio.create_subprocess_exec(
-                *command,
+            process = await sandboxed_exec(
+                command,
+                ctx.working_directory,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=str(ctx.working_directory),
             )
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=20)
             files = stdout.decode("utf-8", errors="replace").splitlines()
@@ -1092,11 +1153,11 @@ class RepoSearchTool(Tool):
             if include:
                 command[1:1] = ["-g", include]
 
-            process = await asyncio.create_subprocess_exec(
-                *command,
+            process = await sandboxed_exec(
+                command,
+                ctx.working_directory,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=str(ctx.working_directory),
             )
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=20)
             lines = stdout.decode("utf-8", errors="replace").splitlines()
@@ -1108,11 +1169,11 @@ class RepoSearchTool(Tool):
         grep_path = shutil.which("grep")
         if grep_path and os.name != "nt":
             command = [grep_path, "-rni", "--include", include or "*", "-F", query, str(path)]
-            process = await asyncio.create_subprocess_exec(
-                *command,
+            process = await sandboxed_exec(
+                command,
+                ctx.working_directory,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=str(ctx.working_directory),
             )
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=20)
             lines = stdout.decode("utf-8", errors="replace").splitlines()
@@ -1298,25 +1359,28 @@ class LocalCodeSearchTool(Tool):
             "symbol": 0,
         }
 
-        if mode in {"all", "path"}:
-            paths = await self._search_paths(query, targets, ctx, include, limit, multi)
-            metadata["path"] = len(paths)
-            if paths:
-                sections.append("Files:\n" + "\n".join(paths))
+        try:
+            if mode in {"all", "path"}:
+                paths = await self._search_paths(query, targets, ctx, include, limit, multi)
+                metadata["path"] = len(paths)
+                if paths:
+                    sections.append("Files:\n" + "\n".join(paths))
 
-        if mode in {"all", "content"}:
-            content = await self._search_content(query, targets, ctx, include, limit, multi)
-            metadata["content"] = len(content)
-            if content:
-                sections.append("Content:\n" + "\n".join(content))
+            if mode in {"all", "content"}:
+                content = await self._search_content(query, targets, ctx, include, limit, multi)
+                metadata["content"] = len(content)
+                if content:
+                    sections.append("Content:\n" + "\n".join(content))
 
-        if mode in {"all", "symbol"}:
-            symbols = await self._search_symbols(
-                query, targets, ctx, language, include, limit, multi
-            )
-            metadata["symbol"] = len(symbols)
-            if symbols:
-                sections.append("Symbols:\n" + "\n".join(symbols))
+            if mode in {"all", "symbol"}:
+                symbols = await self._search_symbols(
+                    query, targets, ctx, language, include, limit, multi
+                )
+                metadata["symbol"] = len(symbols)
+                if symbols:
+                    sections.append("Symbols:\n" + "\n".join(symbols))
+        except SandboxUnavailable as e:
+            return _unavailable(e)
 
         if not sections:
             roots = ", ".join(root.name for root in targets)
@@ -1443,11 +1507,11 @@ class LocalCodeSearchTool(Tool):
             if include:
                 command.extend(["--glob", include])
             command.extend(str(target) for target in targets)
-            process = await asyncio.create_subprocess_exec(
-                *command,
+            process = await sandboxed_exec(
+                command,
+                ctx.working_directory,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=str(ctx.working_directory),
             )
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=20)
             files = stdout.decode("utf-8", errors="replace").splitlines()
@@ -1491,11 +1555,11 @@ class LocalCodeSearchTool(Tool):
                 command.extend(["--glob", include])
             command.extend(["--", query])
             command.extend(str(target) for target in targets)
-            process = await asyncio.create_subprocess_exec(
-                *command,
+            process = await sandboxed_exec(
+                command,
+                ctx.working_directory,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=str(ctx.working_directory),
             )
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=20)
             lines = stdout.decode("utf-8", errors="replace").splitlines()

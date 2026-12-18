@@ -4,7 +4,9 @@ Shell Tools - Simple Command Execution.
 NO command parsing, NO permission trees, NO complex safety checks.
 Just run the command and return output.
 
-Safety is handled at a higher level (user confirmation if enabled).
+Confinement comes from the OS sandbox: every command is started through
+``superqode.sandbox.spawn`` and is refused when the isolation policy cannot be
+enforced. User confirmation, if enabled, is handled at a higher level.
 Git operations can be blocked during workspace tracking to maintain immutable repo guarantees.
 
 Performance features:
@@ -170,6 +172,8 @@ class BashTool(Tool):
         # Emit initial progress
         await ctx.emit_progress(0.0, f"Running: {command[:50]}...")
 
+        from superqode.sandbox.policy import SandboxUnavailable
+
         try:
             # PERFORMANCE: Use streaming mode if callback is set
             from superqode.workspace_evidence import record_check
@@ -177,47 +181,36 @@ class BashTool(Tool):
             run = self._execute_streaming if ctx.on_output else self._execute_buffered
             return await record_check(command, cwd, lambda: run(command, cwd, timeout, ctx))
 
+        except SandboxUnavailable as e:
+            # Fail closed: the command did not run. The message tells the user
+            # how to install a backend or opt out explicitly.
+            return ToolResult(
+                success=False,
+                output="",
+                error=str(e),
+                metadata={"blocked_by": "sandbox", "command": command, "cwd": str(cwd)},
+            )
         except Exception as e:
             return ToolResult(success=False, output="", error=str(e))
 
     @staticmethod
-    async def _spawn(command: str, cwd: Path):
-        """Spawn a command, applying the local OS sandbox when one is active.
+    async def _spawn(command: str, cwd: Path, workspace: Path | None = None):
+        """Spawn a command through the shared sandboxed spawn path.
 
-        When ``SUPERQODE_SANDBOX`` selects a sandbox mode and a backend
-        (Seatbelt/bwrap) is available, the command is confined to the workspace;
-        otherwise it runs through the shell unchanged.
+        The isolation policy and the filtered shell environment are applied by
+        :func:`superqode.sandbox.spawn.sandboxed_shell`. When the policy needs
+        an OS sandbox this host cannot provide, ``SandboxUnavailable`` is
+        raised and nothing runs: there is no unconfined fallback.
         """
-        try:
-            from superqode.sandbox.local_sandbox import build_sandboxed_command
+        from superqode.sandbox.spawn import sandboxed_shell
 
-            plan = build_sandboxed_command(command, cwd)
-        except Exception:
-            from superqode.factory.protection import worker_boundary
-
-            if worker_boundary():
-                raise
-            plan = None
-
-        from .env_policy import build_shell_env
-
-        env = build_shell_env()
         process_options = {"start_new_session": True} if os.name != "nt" else {}
-        if plan is not None and plan.applied:
-            return await asyncio.create_subprocess_exec(
-                *plan.argv,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(cwd),
-                env=env,
-                **process_options,
-            )
-        return await asyncio.create_subprocess_shell(
+        return await sandboxed_shell(
             command,
+            cwd,
+            workspace=workspace,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            cwd=str(cwd),
-            env=env,
             **process_options,
         )
 
@@ -258,7 +251,7 @@ class BashTool(Tool):
         ctx: ToolContext,
     ) -> ToolResult:
         """Execute command and buffer all output (original behavior)."""
-        process = await self._spawn(command, cwd)
+        process = await self._spawn(command, cwd, ctx.working_directory)
 
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
@@ -336,7 +329,7 @@ class BashTool(Tool):
         always drained to EOF so a chatty process never deadlocks on a full
         pipe. Only the bounded preview is sent to the model.
         """
-        process = await self._spawn(command, cwd)
+        process = await self._spawn(command, cwd, ctx.working_directory)
 
         output_chunks = []  # full output for the spill file (bounded by hard cap)
         emitted_bytes = 0
