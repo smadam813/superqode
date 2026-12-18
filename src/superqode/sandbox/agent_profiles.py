@@ -76,6 +76,9 @@ class AgentProfile:
     env: tuple[str, ...] = ()
     #: The agent stores its login in the macOS login keychain.
     keychain: bool = False
+    #: The agent wraps its own commands in Seatbelt on macOS, which refuses a
+    #: second profile inside the one SuperQode starts the agent in.
+    own_seatbelt: bool = False
 
 
 # Identities, short names and commands come from ``agents/data/*.toml``. Key
@@ -99,6 +102,7 @@ AGENT_PROFILES: tuple[AgentProfile, ...] = (
         login_paths=(".codex/auth.json",),
         state_paths=(".codex",),
         env=("OPENAI_API_KEY", "CODEX_API_KEY"),
+        own_seatbelt=True,
     ),
     AgentProfile(
         "gemini",
@@ -188,6 +192,8 @@ class AgentAllowance:
     #: inside the workspace). ``agent_id`` is then only a display name and no
     #: allowance, bundled or user-configured, was applied.
     trusted: bool = True
+    #: See :attr:`AgentProfile.own_seatbelt`.
+    own_seatbelt: bool = False
 
     def config_hint(self) -> str:
         """How the user widens this agent's allowances."""
@@ -523,6 +529,22 @@ def allowance_for(
         extra_writable=tuple(dict.fromkeys(writable)),
         env=tuple(dict.fromkeys(env)),
         trusted=trusted,
+        own_seatbelt=profile is not None and profile.own_seatbelt,
+    )
+
+
+def nested_sandbox_notice(allowance: AgentAllowance, cwd: Path | str) -> str:
+    """What to tell the user when this agent's own sandbox cannot start, or ""."""
+    if not allowance.own_seatbelt or platform.system() != "Darwin":
+        return ""
+    if not _policy.resolve_policy(cwd).confined:
+        return ""
+    agent = allowance.agent_id
+    return (
+        f"[sandbox] '{agent}' puts its own macOS sandbox around each command, and macOS does "
+        "not allow that inside the one SuperQode runs it in. If its commands fail with "
+        "'sandbox_apply: Operation not permitted', turn off the agent's own sandbox for this "
+        "connection; SuperQode's still applies. See Peer agents in the safety documentation."
     )
 
 
@@ -547,6 +569,7 @@ __all__ = [
     "allowance_for",
     "command_agent_id",
     "confined_agent_env",
+    "nested_sandbox_notice",
     "resolve_profile",
     "trusted_program",
 ]

@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from superqode.sandbox.policy import confine_read, read_filter
+
 from .store import FileHarnessStore
 
 
@@ -72,7 +74,7 @@ def resolve_context_handle(
         return "".join(parts)
 
     if kind == "file":
-        return _read_file(_safe_path(value, root))
+        return _read_file(confine_read(_safe_path(value, root), root))
     if kind == "repo":
         return _repo_glob(value or "**/*", root)
     if kind == "diff":
@@ -178,12 +180,16 @@ def _read_file(path: Path) -> str:
 
 
 def _repo_glob(pattern: str, root: Path) -> str:
+    # A symlink in the workspace must not lead this host-side read to a path
+    # the policy denies; such files are left out.
+    readable = read_filter(root)
     files = [
         path
         for path in root.rglob("*")
         if path.is_file()
         and ".git" not in path.parts
         and fnmatch.fnmatch(str(path.relative_to(root)), pattern)
+        and readable(path)
     ]
     files.sort()
     parts: list[str] = []

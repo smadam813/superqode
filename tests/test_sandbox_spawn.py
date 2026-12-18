@@ -36,7 +36,7 @@ def test_spawn_env_extra_is_kept_and_inherit_is_explicit(monkeypatch):
 def test_wrap_command_splits_the_wrapped_argv(monkeypatch):
     monkeypatch.setattr(ls, "_backend_for_platform", lambda: "seatbelt")
     command, args = spawn.wrap_command("npx", ["-y", "server"], Path("/work/proj"))
-    assert command == "sandbox-exec"
+    assert command == "/usr/bin/sandbox-exec"
     assert args[-3:] == ["npx", "-y", "server"]
 
 

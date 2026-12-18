@@ -429,5 +429,9 @@ def test_language_server_initializes_inside_the_sandbox_without_network(workspac
 
     started, argv = asyncio.run(run())
     assert started is True
-    assert argv[0] in {"sandbox-exec", "bwrap"} and argv[-1] == "clangd"
-    assert "(deny network*)" in argv[2] if argv[0] == "sandbox-exec" else "--unshare-net" in argv
+    assert Path(argv[0]).name in {"sandbox-exec", "bwrap"} and argv[-1] == "clangd"
+    assert (
+        "(deny network*)" in argv[2]
+        if argv[0] == "/usr/bin/sandbox-exec"
+        else "--unshare-net" in argv
+    )

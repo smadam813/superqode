@@ -93,7 +93,7 @@ def test_target_and_checks_are_spawned_inside_the_sandbox(monkeypatch, bench_wor
     assert result["status"] == "passed"
     (target_argv, _), (check_argv, _) = calls
     for argv, kwargs in calls:
-        assert argv[:2] == ["sandbox-exec", "-p"]
+        assert argv[:2] == ["/usr/bin/sandbox-exec", "-p"]
         assert str(workspace.resolve()) in argv[2].split("(allow file-write*", 1)[1]
         assert kwargs["cwd"] == str(workspace)
         assert "EXAMPLE_API_KEY" not in kwargs["env"] and kwargs["env"]["PLAIN_SETTING"] == "1"

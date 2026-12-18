@@ -39,7 +39,7 @@ def test_shell_commands_are_planned_through_the_sandbox(monkeypatch, tmp_path):
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     Shell(tmp_path).run(["echo", "hi"], env={"GIVEN": "1"})
-    assert seen["argv"][:2] == ["sandbox-exec", "-p"]
+    assert seen["argv"][:2] == ["/usr/bin/sandbox-exec", "-p"]
     assert seen["argv"][3:] == ["echo", "hi"]
     # Host secrets are filtered; what the caller passed for this command is kept.
     assert "EXAMPLE_API_KEY" not in seen["env"]

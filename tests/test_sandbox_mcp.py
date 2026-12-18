@@ -61,7 +61,7 @@ def test_stdio_server_parameters_are_wrapped(seatbelt, workspace):
     project = workspace / "project"
     server = _server()
     params = _manager(project, server)._stdio_parameters("docs", server.config)
-    assert params["command"] == "sandbox-exec"
+    assert params["command"] == "/usr/bin/sandbox-exec"
     assert params["args"][-3:] == ["npx", "-y", "server"]
     assert str(project.resolve()) in _profile(params)
     assert params["cwd"] is None

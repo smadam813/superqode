@@ -37,9 +37,14 @@ def test_unset_mode_defaults_to_workspace_write():
     assert current_mode() == MODE_WORKSPACE_WRITE
 
 
-def test_invalid_mode_falls_back_to_the_confined_default(monkeypatch):
-    monkeypatch.setenv("SUPERQODE_SANDBOX", "nonsense")
-    assert current_mode() == MODE_WORKSPACE_WRITE
+def test_an_unknown_mode_refuses_to_run_and_names_the_value(monkeypatch):
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "seatbelt")
+    monkeypatch.setenv("SUPERQODE_SANDBOX", "readonly")
+    assert current_mode() == MODE_READ_ONLY
+    with pytest.raises(SandboxUnavailable, match="'readonly'.*SUPERQODE_SANDBOX.*read-only"):
+        build_sandboxed_command("ls", Path("/tmp"))
+    status = ls.sandbox_status()
+    assert status["blocked"] and not status["active"] and "'readonly'" in status["help"]
 
 
 def test_no_backend_fails_closed(monkeypatch):
@@ -121,7 +126,7 @@ def test_seatbelt_workspace_write_profile(monkeypatch):
     monkeypatch.setattr(ls, "_backend_for_platform", lambda: "seatbelt")
     plan = build_sandboxed_command("echo hi", Path("/work/proj"), mode=MODE_WORKSPACE_WRITE)
     assert plan.applied and plan.backend == "seatbelt"
-    assert plan.argv[0] == "sandbox-exec"
+    assert plan.argv[0] == "/usr/bin/sandbox-exec"
     profile = plan.argv[2]
     assert "(deny file-write*)" in profile
     assert "/work/proj" in profile  # workspace is writable
@@ -142,7 +147,7 @@ def test_bwrap_workspace_write(monkeypatch):
     monkeypatch.setattr(ls, "_backend_for_platform", lambda: "bwrap")
     plan = build_sandboxed_command("echo hi", Path("/work/proj"), mode=MODE_WORKSPACE_WRITE)
     assert plan.applied and plan.backend == "bwrap"
-    assert plan.argv[0] == "bwrap"
+    assert Path(plan.argv[0]).name == "bwrap"
     assert "--ro-bind" in plan.argv
     assert "--bind" in plan.argv  # workspace bound rw
     assert "--unshare-net" not in plan.argv  # network allowed

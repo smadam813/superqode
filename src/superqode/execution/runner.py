@@ -469,7 +469,7 @@ class TestRunner:
         process = await sandboxed_exec(
             cmd,
             package_dir,
-            extra_writable=(self.project_root,),
+            workspace=self.project_root,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )

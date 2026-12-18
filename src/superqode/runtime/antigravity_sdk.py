@@ -17,7 +17,7 @@ from typing import Any
 from ..agent.loop import AgentConfig, AgentMessage, AgentResponse
 from ..harness.events import HarnessEvent
 from ..sandbox.policy import SandboxUnavailable
-from ..sandbox.spawn import spawn_env, wrap_command
+from ..sandbox.spawn import loader_safe, spawn_env, wrap_command
 from .errors import RuntimeNotInstalledError
 
 logger = logging.getLogger(__name__)
@@ -227,13 +227,14 @@ class AntigravitySDKRuntime:
                     self._mcp_skipped[server_id] = reason
                     logger.warning(reason)
                     continue
+                line, env = loader_safe([command, *args], spawn_env(extra=config.env or None))
                 _reserve_mcp_name(converted_names, sdk_name, server_id)
                 converted.append(
                     antigravity_types.McpStdioServer(
                         name=sdk_name,
-                        command=command,
-                        args=args,
-                        env=spawn_env(extra=config.env or None),
+                        command=line[0],
+                        args=line[1:],
+                        env=env,
                         timeout_seconds=max(1, int(config.timeout)),
                     )
                 )

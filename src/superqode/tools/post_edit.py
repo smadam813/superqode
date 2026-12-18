@@ -22,6 +22,7 @@ import asyncio
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 from typing import List
 
@@ -96,9 +97,10 @@ async def _check_python(file_path: Path, cwd: Path) -> List[str]:
             raise
         except Exception:
             pass
-    # Syntax-only fallback.
+    # Syntax-only fallback, with the interpreter SuperQode itself runs on: the
+    # host may have no command named ``python``.
     try:
-        code, _, err = await _run(["python", "-m", "py_compile", _arg(file_path, cwd)], cwd)
+        code, _, err = await _run([sys.executable, "-m", "py_compile", _arg(file_path, cwd)], cwd)
         if code != 0:
             msg = err.strip().splitlines()
             return [m for m in msg if m.strip()][:_MAX_FINDINGS]

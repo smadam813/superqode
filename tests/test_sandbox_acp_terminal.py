@@ -121,7 +121,7 @@ def test_tui_terminal_args_are_an_argv_not_a_shell_line(tui, tmp_path, monkeypat
 
 def test_tui_terminal_plans_argv_and_shell_lines_through_the_sandbox(tui, tmp_path, popen_spy):
     result = tui(tmp_path, "terminal/create", {"command": "echo", "args": ["a b", "; x"]})
-    assert popen_spy["argv"][:2] == ["sandbox-exec", "-p"]
+    assert popen_spy["argv"][:2] == ["/usr/bin/sandbox-exec", "-p"]
     assert popen_spy["argv"][3:] == ["echo", "a b", "; x"]
     assert "shell" not in popen_spy["kwargs"]
     # The spawn failed: the agent is told, and no phantom terminal id is handed out.
@@ -252,7 +252,7 @@ async def test_desktop_terminal_is_planned_through_the_sandbox_after_approval(
             }
         )
     argv, kwargs = launch.await_args.args, launch.await_args.kwargs
-    assert list(argv[:2]) == ["sandbox-exec", "-p"]
+    assert list(argv[:2]) == ["/usr/bin/sandbox-exec", "-p"]
     assert list(argv[3:]) == ["echo", "hi", "; touch PWNED"]
     assert kwargs["env"]["CI"] == "true"
     assert "GITHUB_TOKEN" not in kwargs["env"] and "EXAMPLE_API_KEY" not in kwargs["env"]
