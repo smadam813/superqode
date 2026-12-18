@@ -303,6 +303,7 @@ class LocalSandboxBackend:
             completed = sandboxed_run(
                 command,
                 workdir,
+                workspace=self.root,
                 capture_output=True,
                 text=True,
                 timeout=timeout,

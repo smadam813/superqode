@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Optional
 from .agent.loop import AgentConfig, AgentResponse
 from .agent.loop_policy import core_loop_policy, workbench_loop_policy
 from .runtime import create_runtime, resolve_runtime_name
+from .runtime.registry import runs_superqode_tools
 from .runtime.errors import HeadlessSetupError
 from .agent.session_manager import SessionManager, SessionMessage, SessionMetadata
 from .agent.system_prompts import SystemPromptLevel
@@ -46,8 +47,8 @@ def sandbox_run_record(cwd: Optional[Path] = None) -> Dict[str, Any]:
         "mode": policy.mode,
         "source": policy.source,
         "backend": backend,
-        "confined": policy.confined and backend != "none",
-        "blocked": policy.confined and backend == "none",
+        "confined": policy.confined and backend != "none" and not policy.error,
+        "blocked": bool(policy.error) or (policy.confined and backend == "none"),
     }
 
 
@@ -55,8 +56,9 @@ def _require_sandbox_backend(cwd: Optional[Path] = None) -> None:
     """Fail before any model call when every tool command would be refused."""
     if sandbox_run_record(cwd)["blocked"]:
         from .sandbox.local_sandbox import UNAVAILABLE_HELP
+        from .sandbox.policy import resolve_policy
 
-        raise HeadlessSetupError(UNAVAILABLE_HELP)
+        raise HeadlessSetupError(resolve_policy(cwd).error or UNAVAILABLE_HELP)
 
 
 @dataclass(frozen=True)
@@ -260,9 +262,13 @@ async def run_headless(
         uses_tools = custom_harness.spec.flavor != HarnessFlavor.NO_TOOL and not (
             custom_harness.spec.metadata.get("pure_permissions")
         )
+        tool_runtime = runtime or custom_harness.spec.runtime.backend
     else:
         uses_tools = profile_name != "no-tool"
-    if uses_tools:
+        tool_runtime = resolve_runtime_name(cli=runtime)
+    # A vendor runtime runs its own commands under its own controls; a missing
+    # backend changes nothing for it.
+    if uses_tools and runs_superqode_tools(tool_runtime):
         _require_sandbox_backend(requested_working_directory)
     storage_dir = str((requested_working_directory / ".superqode" / "sessions").resolve())
     active_working_directory = requested_working_directory

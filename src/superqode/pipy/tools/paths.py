@@ -58,21 +58,9 @@ def read_filter(cwd: str | Path) -> Callable[[Path], bool]:
     entry inside it that resolves to a denied location, such as a symlink to a
     credential file. The policy is resolved once, not per file.
     """
-    from superqode.sandbox.policy import resolve_policy
+    from superqode.sandbox import policy
 
-    policy = resolve_policy(cwd)
-    if not policy.confined:
-        return lambda path: True
-    denied = policy.deny_read
-
-    def readable(path: Path) -> bool:
-        try:
-            target = Path(path).resolve()
-        except OSError:
-            return False
-        return not any(target == root or target.is_relative_to(root) for root in denied)
-
-    return readable
+    return policy.read_filter(cwd)
 
 
 def display_path(path: Path, cwd: str | Path) -> str:

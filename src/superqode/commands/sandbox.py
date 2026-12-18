@@ -58,7 +58,7 @@ def sandbox_doctor(backend, json_output):
 
 def _local_policy_report() -> dict:
     """The isolation policy the local OS sandbox applies to agent commands."""
-    from superqode.sandbox.local_sandbox import UNAVAILABLE_HELP, sandbox_status
+    from superqode.sandbox.local_sandbox import sandbox_status
 
     status = sandbox_status()
     if status["blocked"]:
@@ -80,14 +80,14 @@ def _local_policy_report() -> dict:
         "network": status["network"],
     }
     if status["blocked"]:
-        report["help"] = UNAVAILABLE_HELP
+        report["help"] = status["help"]
     return report
 
 
 def _echo_local_policy(policy: dict) -> None:
     states = {
         "confined": "confined (agent commands run inside the OS sandbox)",
-        "blocked": "blocked (no OS sandbox on this host; agent commands are refused)",
+        "blocked": "blocked (agent commands are refused)",
         "unconfined": "UNCONFINED (agent commands run with your full user access)",
     }
     click.echo("")

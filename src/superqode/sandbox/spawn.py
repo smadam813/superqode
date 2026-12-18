@@ -120,6 +120,28 @@ def spawn_env(
     return env
 
 
+def loader_safe(
+    argv: Sequence[str], env: Mapping[str, str] | None
+) -> tuple[list[str], dict[str, str] | None]:
+    """Keep *env*'s dynamic-loader settings away from the sandbox program.
+
+    ``LD_PRELOAD`` from an agent or a project would load code into ``bwrap``
+    itself, before it has confined anything. ``bwrap`` sets those variables
+    for the command instead. Values this process already runs with are the
+    user's own. ``sandbox-exec`` is a system binary and ignores ``DYLD_*``.
+    """
+    argv = list(argv)
+    if env is None or not argv or Path(argv[0]).name != "bwrap":
+        return argv, None if env is None else dict(env)
+    kept = dict(env)
+    moved: list[str] = []
+    for name, value in env.items():
+        if name.startswith("LD_") and os.environ.get(name) != value:
+            moved += ["--setenv", name, value]
+            del kept[name]
+    return [argv[0], *moved, *argv[1:]], kept
+
+
 def _split(options: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     plan = {
         key: options.pop(key)
@@ -146,6 +168,14 @@ def _env(options: dict[str, Any], env_options: dict[str, Any]) -> dict[str, str]
     )
 
 
+def _launch(
+    plan: SandboxPlan, options: dict[str, Any], env_options: dict[str, Any]
+) -> tuple[list[str], dict[str, str] | None]:
+    """The argv and environment to start *plan* with."""
+    env = _env(options, env_options)
+    return loader_safe(plan.argv, env) if plan.applied else (plan.argv, env)
+
+
 async def sandboxed_exec(
     argv: Sequence[str], cwd: Path | str, **options: Any
 ) -> asyncio.subprocess.Process:
@@ -156,8 +186,8 @@ async def sandboxed_exec(
     """
     plan_options, env_options, rest = _split(dict(options))
     plan = plan_spawn(argv, cwd, **plan_options)
-    env = _env(rest, env_options)
-    return await asyncio.create_subprocess_exec(*plan.argv, cwd=str(cwd), env=env, **rest)
+    line, env = _launch(plan, rest, env_options)
+    return await asyncio.create_subprocess_exec(*line, cwd=str(cwd), env=env, **rest)
 
 
 async def sandboxed_shell(
@@ -171,9 +201,9 @@ async def sandboxed_shell(
     """
     plan_options, env_options, rest = _split(dict(options))
     plan = plan_spawn([_SHELL, "-c", command], cwd, **plan_options)
-    env = _env(rest, env_options)
+    line, env = _launch(plan, rest, env_options)
     if plan.applied or os.name != "nt":
-        return await asyncio.create_subprocess_exec(*plan.argv, cwd=str(cwd), env=env, **rest)
+        return await asyncio.create_subprocess_exec(*line, cwd=str(cwd), env=env, **rest)
     # Unconfined on Windows: there is no /bin/sh, use the platform shell.
     return await asyncio.create_subprocess_shell(command, cwd=str(cwd), env=env, **rest)
 
@@ -194,7 +224,8 @@ def sandboxed_popen(argv: Sequence[str] | str, cwd: Path | str, **options: Any) 
             )
     else:
         plan = plan_spawn(argv, cwd, **plan_options)
-    return subprocess.Popen(plan.argv, cwd=str(cwd), env=_env(rest, env_options), **rest)
+    line, env = _launch(plan, rest, env_options)
+    return subprocess.Popen(line, cwd=str(cwd), env=env, **rest)
 
 
 def sandboxed_run(
@@ -203,13 +234,22 @@ def sandboxed_run(
     """``subprocess.run`` under the isolation policy. A string is a shell line."""
     plan_options, env_options, rest = _split(dict(options))
     rest.pop("shell", None)
-    line = [_SHELL, "-c", argv] if isinstance(argv, str) else argv
-    plan = plan_spawn(line, cwd, **plan_options)
-    return subprocess.run(plan.argv, cwd=str(cwd), env=_env(rest, env_options), **rest)
+    if isinstance(argv, str):
+        plan = plan_spawn([_SHELL, "-c", argv], cwd, **plan_options)
+        if not plan.applied and os.name == "nt":
+            # Unconfined on Windows: there is no /bin/sh, use the platform shell.
+            return subprocess.run(
+                argv, shell=True, cwd=str(cwd), env=_env(rest, env_options), **rest
+            )
+    else:
+        plan = plan_spawn(argv, cwd, **plan_options)
+    line, env = _launch(plan, rest, env_options)
+    return subprocess.run(line, cwd=str(cwd), env=env, **rest)
 
 
 __all__ = [
     "SandboxUnavailable",
+    "loader_safe",
     "plan_spawn",
     "sandboxed_argv",
     "sandboxed_exec",

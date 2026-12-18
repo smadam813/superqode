@@ -22,7 +22,7 @@ import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from .secret_paths import default_secret_paths
 
@@ -59,6 +59,9 @@ PROTECTED_WRITE_PATHS = (
     ".superqode/mcp.json",
     ".superqode/agents",
     ".superqode/superqode.yaml",
+    # The second place SuperQode reads the user's own MCP servers, skills and
+    # instructions from (``mcp.config.user_config_dirs``).
+    ".config/superqode",
 )
 
 
@@ -66,6 +69,57 @@ def protected_write_paths() -> tuple[Path, ...]:
     home = Path.home()
     paths = [home / name for name in PROTECTED_WRITE_PATHS]
     return tuple(dict.fromkeys([*paths, *(_safe_resolve(path) for path in paths)]))
+
+
+def protected_write_parents() -> tuple[Path, ...]:
+    """Directories between the home directory and a protected path.
+
+    They must stay where they are: moving ``~/.superqode`` aside and putting a
+    prepared directory in its place would replace the files inside it.
+    """
+    home = Path.home()
+    parents = [
+        parent
+        for name in PROTECTED_WRITE_PATHS
+        for parent in (home / name).parents
+        if parent != home and parent.is_relative_to(home)
+    ]
+    ordered = sorted(dict.fromkeys(parents), key=lambda path: len(path.parts))
+    return tuple(dict.fromkeys([*ordered, *(_safe_resolve(path) for path in ordered)]))
+
+
+def pin_protected_paths(roots: Iterable[Path], *, files: bool = True) -> tuple[Path, ...]:
+    """Create missing protected paths that sit inside a writable root.
+
+    Their parent directories come first, on every platform: an existing
+    directory can be kept in place, while a missing one could be supplied
+    ready-made. With *files* (Linux) the protected paths follow. A mount can protect only what exists, so on Linux a command whose writable
+    roots include the home directory could create ``~/.superqode.yaml`` and
+    turn the sandbox off for the next command. An empty mapping is valid YAML
+    and JSON and changes nothing. Raises when the path cannot be created,
+    because the command could then create it instead.
+    """
+    roots = tuple(roots)
+    created: list[Path] = []
+    parents = protected_write_parents()
+    wanted = [Path.home() / name for name in PROTECTED_WRITE_PATHS] if files else []
+    for path in (*parents, *wanted):
+        if path.exists() or not any(_is_within(_safe_resolve(path), root) for root in roots):
+            continue
+        try:
+            if path not in parents and path.suffix in (".yaml", ".json"):
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                with os.fdopen(os.open(path, flags, 0o600), "w", encoding="utf-8") as stream:
+                    stream.write("{}\n")
+            else:
+                path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise SandboxUnavailable(
+                f"The sandbox cannot protect {path}, which would be writable to this command, "
+                f"and creating it failed ({exc}). The command was not run."
+            ) from exc
+        created.append(path)
+    return tuple(created)
 
 
 def harden_host_git() -> None:
@@ -105,6 +159,9 @@ class IsolationPolicy:
     #: may connect to servers on this machine's loopback (macOS; on Linux the
     #: sandbox has a private loopback either way).
     allow_local: bool = False
+    #: Set when a configured mode is not one SuperQode knows. Commands and
+    #: writes are then refused: guessing could be looser than what was meant.
+    error: str = ""
 
     @property
     def confined(self) -> bool:
@@ -123,6 +180,7 @@ class IsolationPolicy:
         return {
             "mode": self.mode,
             "source": self.source,
+            "error": self.error,
             "confined": self.confined,
             "deny_read": [str(path) for path in self.deny_read],
             "allow_write": [str(path) for path in self.allow_write],
@@ -143,6 +201,8 @@ _session = _Session()
 
 def normalize_mode(value: Any) -> str | None:
     """A valid mode name, or None when *value* is not one."""
+    if value is False:
+        return MODE_OFF  # YAML reads an unquoted ``off`` as False.
     mode = str(value or "").strip().lower()
     return mode if mode in VALID_MODES else None
 
@@ -222,7 +282,7 @@ def _load_yaml(path: Path) -> Mapping[str, Any]:
 def _sandbox_section(path: Path) -> Mapping[str, Any]:
     section = _load_yaml(path).get("sandbox")
     # ``sandbox: read-only`` is accepted as shorthand for ``sandbox: {mode: read-only}``.
-    if isinstance(section, str):
+    if isinstance(section, (str, bool)):
         return {"mode": section}
     return _mapping(section)
 
@@ -257,14 +317,25 @@ def _paths(values: Iterable[str], base: Path) -> tuple[Path, ...]:
     return tuple(dict.fromkeys(out))
 
 
-def _governance_mode() -> str | None:
+def _governance_mode() -> Any:
+    """The governance bundle's ``sandbox`` value as written, or None."""
     try:
         from superqode.governance import active_governance
 
         bundle = active_governance()
     except Exception:
         return None
-    return normalize_mode(getattr(bundle, "sandbox", "")) if bundle is not None else None
+    return getattr(bundle, "sandbox", None) if bundle is not None else None
+
+
+def _mode_error(value: Any, where: str) -> str:
+    """Why *value* cannot be used as a mode, or "" when it is unset or valid."""
+    if value is None or value == "" or normalize_mode(value) is not None:
+        return ""
+    return (
+        f"Unknown sandbox mode {str(value)!r} in {where}. Nothing was run. "
+        f"Use one of: {', '.join(sorted(VALID_MODES))}."
+    )
 
 
 def _tighten(current: str, candidate: str | None) -> str:
@@ -279,15 +350,20 @@ def resolve_policy(cwd: Path | str | None = None) -> IsolationPolicy:
     home = Path.home()
     user = _sandbox_section(_user_config_path())
 
-    env_mode = os.environ.get(MODE_ENV)
+    env_mode = os.environ.get(MODE_ENV, "").strip()
+    error = ""
     if _session.mode is not None:
         mode, source = _session.mode, "session"
-    elif env_mode is not None and normalize_mode(env_mode) is not None:
+    elif env_mode:
         mode, source = normalize_mode(env_mode), "environment"
-    elif normalize_mode(user.get("mode")) is not None:
-        mode, source = normalize_mode(user.get("mode")), "user-config"
+        error = _mode_error(env_mode, f"the {MODE_ENV} environment variable")
+    elif user.get("mode") not in (None, ""):
+        mode, source = normalize_mode(user["mode"]), "user-config"
+        error = _mode_error(user["mode"], f"sandbox.mode in {_user_config_path()}")
     else:
         mode, source = DEFAULT_MODE, "default"
+    # The strictest mode stands in for one that is not known, next to the error.
+    mode = mode or MODE_READ_ONLY
 
     deny = list(default_secret_paths(home))
     deny += _paths(_strings(user.get("deny_read")), home)
@@ -299,11 +375,14 @@ def resolve_policy(cwd: Path | str | None = None) -> IsolationPolicy:
     project_file = workspace / "superqode.yaml"
     if project_file != _user_config_path() and project_file.is_file():
         project = _sandbox_section(project_file)
+        error = error or _mode_error(project.get("mode"), f"sandbox.mode in {project_file}")
         tightened = _tighten(mode, normalize_mode(project.get("mode")))
         if tightened != mode:
             mode, source = tightened, "project-config"
         deny += _paths(_strings(project.get("deny_read")), workspace)
-    tightened = _tighten(mode, _governance_mode())
+    governance = _governance_mode()
+    error = error or _mode_error(governance, "the governance bundle's guardrails.sandbox")
+    tightened = _tighten(mode, normalize_mode(governance))
     if tightened != mode:
         mode, source = tightened, "governance"
 
@@ -315,6 +394,7 @@ def resolve_policy(cwd: Path | str | None = None) -> IsolationPolicy:
         source=source,
         # User config only. A project file cannot open the host's loopback.
         allow_local=network.get("allow_local") is True,
+        error=error,
     )
 
 
@@ -482,7 +562,46 @@ class GitMetadata:
                 parts = target.relative_to(modules).parts
                 if "hooks" in parts or (parts and parts[-1] in _GIT_CONFIG_NAMES):
                     return True
+            worktrees = root / "worktrees"
+            if _is_within(target, worktrees):
+                parts = target.relative_to(worktrees).parts
+                if len(parts) < 2 or parts[1] in _WORKTREE_PROTECTED_NAMES:
+                    return True
         return False
+
+    def anchors(self) -> tuple[Path, ...]:
+        """Existing directories that must not be moved, parents first.
+
+        Renaming one aside and putting an edited copy in its place would step
+        around the protection of the files inside it.
+        """
+        found: list[Path] = []
+        for root in self.dirs:
+            found.append(root)
+            for module in submodule_git_dirs(root):
+                found += [module, *(p for p in module.parents if _is_within(p, root))]
+            entries = worktree_entries(root)
+            if entries:
+                found += [root / "worktrees", *entries]
+            if (root / "modules").is_dir():
+                found.append(root / "modules")
+        ordered = sorted(dict.fromkeys(found), key=lambda path: (len(path.parts), str(path)))
+        return tuple(path for path in ordered if path.is_dir() and not path.is_symlink())
+
+    def worktree_files(self) -> tuple[Path, ...]:
+        """Pointer and config files of the repository's existing linked worktrees.
+
+        Only existing entries: creating a worktree inside the workspace writes
+        a new one, and that stays possible.
+        """
+        return tuple(
+            dict.fromkeys(
+                entry / name
+                for root in self.dirs
+                for entry in worktree_entries(root)
+                for name in _WORKTREE_PROTECTED_NAMES
+            )
+        )
 
 
 #: Content of SuperQode's ``commondir`` pin: git reads it as "this directory".
@@ -531,7 +650,20 @@ def submodule_git_dirs(gitdir: Path) -> list[Path]:
     return found
 
 
+def worktree_entries(gitdir: Path) -> list[Path]:
+    """The directories of *gitdir*'s linked worktrees (``worktrees/<name>``)."""
+    try:
+        return sorted(
+            entry
+            for entry in (gitdir / "worktrees").iterdir()
+            if entry.is_dir() and not entry.is_symlink()
+        )
+    except OSError:
+        return []
+
+
 _GIT_CONFIG_NAMES = ("config", "config.worktree")
+_WORKTREE_PROTECTED_NAMES = ("commondir", "gitdir", "config.worktree")
 # ``commondir`` and ``gitdir`` are the pointers that say where a linked
 # worktree's repository lives. They decide what is writable, so sandboxed work
 # must not be able to rewrite them.
@@ -648,10 +780,51 @@ def confine_read(path: Path | str, cwd: Path | str | None = None) -> Path:
     return target
 
 
-def confine_write(path: Path | str, cwd: Path | str) -> Path:
-    """Return the resolved *path*, or raise if the policy denies writing it."""
+def read_filter(cwd: Path | str | None = None) -> Callable[[Path], bool]:
+    """A predicate for files found by walking a directory the model named.
+
+    The directory itself goes through :func:`confine_read`. This catches an
+    entry inside it that resolves to a denied location, such as a symlink to a
+    credential file. The policy is resolved once, not per file.
+    """
+    policy = resolve_policy(cwd)
+    if not policy.confined:
+        return lambda path: True
+    denied = policy.deny_read
+    identities = {identity for identity in map(_identity, denied) if identity}
+    directories: dict[Path, bool] = {}
+
+    def denied_directory(path: Path) -> bool:
+        if path not in directories:
+            directories[path] = _identity(path) in identities or (
+                path != path.parent and denied_directory(path.parent)
+            )
+        return directories[path]
+
+    def readable(path: Path) -> bool:
+        try:
+            target = Path(path).resolve()
+        except (OSError, RuntimeError):
+            return False
+        if any(_is_within(target, root) for root in denied):
+            return False
+        return _identity(target) not in identities and not denied_directory(target.parent)
+
+    return readable
+
+
+def confine_write(
+    path: Path | str, cwd: Path | str, *, extra_writable: Iterable[Path | str] = ()
+) -> Path:
+    """Return the resolved *path*, or raise if the policy denies writing it.
+
+    *extra_writable* are directories the user opened besides the workspace.
+    They count only in ``workspace-write``, and get the same Git protection.
+    """
     target = _resolved(path, cwd)
     policy = resolve_policy(cwd)
+    if policy.error:
+        raise SandboxViolation(policy.error)
     if not policy.confined:
         return target
     if _denied_by(target, policy.deny_read):
@@ -663,18 +836,22 @@ def confine_write(path: Path | str, cwd: Path | str) -> Path:
             f"Sandbox policy denies writing {target}: it is user-level configuration that "
             "SuperQode trusts."
         )
-    git = git_metadata(cwd)
-    if git.protects(target):
-        raise SandboxViolation(
-            f"Sandbox policy denies writing {target}: repository git config and hooks are "
-            "protected because git runs them as commands."
-        )
-    if policy.mode == MODE_WORKSPACE_WRITE and git.guards(target, Path(cwd)):
-        raise SandboxViolation(
-            f"Sandbox policy denies replacing {target}: sandboxed work may not create, move or "
-            "replace the workspace's git directory."
-        )
-    for root in writable_roots(cwd, policy):
+    granted = [_safe_resolve(_expand(root)) for root in extra_writable]
+    if policy.mode != MODE_WORKSPACE_WRITE:
+        granted = []
+    for base in (Path(cwd), *granted):
+        git = git_metadata(base)
+        if git.protects(target):
+            raise SandboxViolation(
+                f"Sandbox policy denies writing {target}: repository git config and hooks are "
+                "protected because git runs them as commands."
+            )
+        if policy.mode == MODE_WORKSPACE_WRITE and git.guards(target, base):
+            raise SandboxViolation(
+                f"Sandbox policy denies replacing {target}: sandboxed work may not create, move "
+                "or replace the workspace's git directory."
+            )
+    for root in (*writable_roots(cwd, policy), *granted):
         if _is_within(target, root) or _is_within(target, _safe_resolve(root)):
             return target
     scope = "temporary directories" if policy.mode == MODE_READ_ONLY else "the workspace"
@@ -710,6 +887,7 @@ __all__ = [
     "current_mode",
     "git_metadata",
     "normalize_mode",
+    "read_filter",
     "resolve_policy",
     "session_mode",
     "set_session_mode",

@@ -402,6 +402,13 @@ def _clear_index(conn: sqlite3.Connection) -> None:
 
 
 def _iter_indexable_files(root: Path) -> Iterable[Path]:
+    from superqode.sandbox.policy import read_filter
+
+    # The index is searched for the model, so it holds nothing the policy
+    # denies, including files reached through a symlink.
+    readable = read_filter(root if root.is_dir() else root.parent)
+    if not readable(root):
+        return
     if root.is_file():
         if root.suffix.lower() in TEXT_EXTENSIONS and _size_ok(root):
             yield root
@@ -417,7 +424,7 @@ def _iter_indexable_files(root: Path) -> Iterable[Path]:
             continue
         if path.suffix.lower() not in TEXT_EXTENSIONS:
             continue
-        if not _size_ok(path):
+        if not _size_ok(path) or not readable(path):
             continue
         yield path
 

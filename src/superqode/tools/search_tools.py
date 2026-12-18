@@ -14,9 +14,9 @@ import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from superqode.sandbox.policy import SandboxUnavailable, SandboxViolation, confine_read
+from superqode.sandbox.policy import SandboxUnavailable, SandboxViolation, confine_read, read_filter
 from superqode.sandbox.spawn import sandboxed_exec
 
 from .base import Tool, ToolResult, ToolContext
@@ -794,7 +794,7 @@ class CodeSearchTool(Tool):
         query_pattern = re.compile(re.escape(query), re.IGNORECASE)
 
         # Find files
-        for file_path in self._find_code_files(path, language):
+        for file_path in self._find_code_files(path, language, read_filter(ctx.working_directory)):
             lang = self._get_language(file_path)
             if not lang:
                 continue
@@ -908,7 +908,7 @@ class CodeSearchTool(Tool):
         results = []
         query_lower = query.lower()
 
-        for file_path in self._find_code_files(path, language):
+        for file_path in self._find_code_files(path, language, read_filter(ctx.working_directory)):
             lang = self._get_language(file_path)
             if not lang:
                 continue
@@ -940,8 +940,10 @@ class CodeSearchTool(Tool):
 
         return results[: self.MAX_RESULTS]
 
-    def _find_code_files(self, path: Path, language: Optional[str]) -> List[Path]:
-        """Find code files in a directory."""
+    def _find_code_files(
+        self, path: Path, language: Optional[str], readable: Callable[[Path], bool]
+    ) -> List[Path]:
+        """Find code files in a directory that the isolation policy lets us read."""
         files = []
 
         if language:
@@ -964,7 +966,8 @@ class CodeSearchTool(Tool):
                     for p in parts
                 ):
                     continue
-                files.append(file_path)
+                if readable(file_path):
+                    files.append(file_path)
 
         return files
 
@@ -1185,8 +1188,9 @@ class RepoSearchTool(Tool):
         results: List[str] = []
         query_lower = query.lower()
         glob_pattern = include or "**/*"
+        readable = read_filter(ctx.working_directory)
         for file_path in path.rglob("*") if not include else path.glob(glob_pattern):
-            if not file_path.is_file():
+            if not file_path.is_file() or not readable(file_path):
                 continue
             try:
                 content = file_path.read_text(errors="replace")
@@ -1570,7 +1574,9 @@ class LocalCodeSearchTool(Tool):
 
         results: list[str] = []
         query_lower = query.lower()
-        for path in self._iter_candidate_files(targets, include, None):
+        for path in self._iter_candidate_files(
+            targets, include, None, read_filter(ctx.working_directory)
+        ):
             try:
                 for line_num, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
                     if query_lower in line.lower():
@@ -1596,7 +1602,9 @@ class LocalCodeSearchTool(Tool):
     ) -> List[str]:
         query_pattern = re.compile(re.escape(query), re.IGNORECASE)
         out: list[str] = []
-        for file_path in self._iter_candidate_files(targets, include, language):
+        for file_path in self._iter_candidate_files(
+            targets, include, language, read_filter(ctx.working_directory)
+        ):
             lang = CodeSearchTool()._get_language(file_path)
             if not lang:
                 continue
@@ -1613,7 +1621,11 @@ class LocalCodeSearchTool(Tool):
         return out
 
     def _iter_candidate_files(
-        self, targets: List[Path], include: Optional[str], language: Optional[str]
+        self,
+        targets: List[Path],
+        include: Optional[str],
+        language: Optional[str],
+        readable: Callable[[Path], bool],
     ) -> List[Path]:
         code = CodeSearchTool()
         allowed_exts = {
@@ -1638,7 +1650,8 @@ class LocalCodeSearchTool(Tool):
                     for part in rel_parts
                 ):
                     continue
-                files.append(path)
+                if readable(path):
+                    files.append(path)
         return files
 
     def _symbols_in_file(self, file_path: Path, language: str) -> List[dict[str, Any]]:

@@ -29,6 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .policy import (
+    pin_protected_paths,
+    protected_write_parents,
     protected_write_paths,
     workspace_git_guard,
     MODE_DANGER,
@@ -72,11 +74,51 @@ def current_mode() -> str:
     return resolve_policy().mode
 
 
+# The sandbox program is started by absolute path. A bare name would be looked
+# up on the child's PATH, which an agent, a project's MCP configuration or an
+# activated in-project virtualenv can point at a program of their own.
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+_SYSTEM_BIN_DIRS = (
+    "/usr/bin",
+    "/bin",
+    "/usr/local/bin",
+    "/run/wrappers/bin",
+    "/run/current-system/sw/bin",
+)
+
+
+def _bwrap_binary() -> str | None:
+    """Absolute path of ``bwrap``: a system directory first, then our own PATH."""
+    for directory in _SYSTEM_BIN_DIRS:
+        candidate = Path(directory) / "bwrap"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    found = shutil.which("bwrap")
+    return str(Path(found).resolve()) if found else None
+
+
+def _trusted_bwrap(writable: list[Path]) -> str:
+    """``bwrap``'s path, refused when sandboxed work could have written it."""
+    binary = _bwrap_binary()
+    if binary is None:
+        return f"{_SYSTEM_BIN_DIRS[0]}/bwrap"
+    path = Path(binary)
+    if str(path.parent) not in _SYSTEM_BIN_DIRS:
+        for root in writable:
+            if path.is_relative_to(root):
+                raise SandboxUnavailable(
+                    f"The only bwrap on PATH is {path}, inside {root}, which sandboxed commands "
+                    "can write. The command was not run. Install Bubblewrap from your "
+                    "distribution, or remove that copy from PATH."
+                )
+    return binary
+
+
 def _backend_for_platform() -> str:
     system = platform.system()
-    if system == "Darwin" and shutil.which("sandbox-exec"):
+    if system == "Darwin" and Path(SANDBOX_EXEC).is_file():
         return "seatbelt"
-    if system == "Linux" and shutil.which("bwrap") and _bwrap_works():
+    if system == "Linux" and _bwrap_binary() and _bwrap_works():
         return "bwrap"
     return "none"
 
@@ -95,7 +137,16 @@ def _bwrap_works() -> bool:
     if _bwrap_ok is None:
         import subprocess
 
-        probe = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+        probe = [
+            _bwrap_binary() or "bwrap",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+        ]
         probe += ["--unshare-pid", "--new-session", "--cap-drop", "ALL", "/bin/true"]
         try:
             _bwrap_ok = subprocess.run(probe, capture_output=True, timeout=10).returncode == 0
@@ -153,6 +204,65 @@ _LAUNCH_SERVICES = (
 )
 
 
+def _control_sockets() -> list[Path]:
+    """Sockets of local services that run commands for whoever connects.
+
+    A terminal multiplexer, a container engine or the user service manager
+    would carry out a sandboxed command's request outside the sandbox. Both the
+    written and the resolved path are listed.
+    """
+    home = Path.home()
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}")
+    temps = [Path(os.environ.get(name) or "/tmp") for name in ("TMUX_TMPDIR", "TMPDIR")]
+    paths = [
+        # Terminal multiplexers.
+        *(temp / f"{name}-{uid}" for temp in (Path("/tmp"), *temps) for name in ("tmux", "zellij")),
+        *(temp / ".screen" for temp in temps),
+        Path("/tmp/screens"),
+        Path("/tmp/uscreens"),
+        Path("/run/screen"),
+        Path("/var/run/screen"),
+        home / ".screen",
+        runtime / "zellij",
+        # Container engines.
+        Path("/var/run/docker.sock"),
+        Path("/run/docker.sock"),
+        Path("/run/podman"),
+        Path("/run/containerd"),
+        Path("/run/crio"),
+        runtime / "docker.sock",
+        runtime / "podman",
+        home / ".docker" / "run",
+        home / ".docker" / "desktop",
+        home / ".orbstack" / "run",
+        home / ".rd",
+        home / ".colima",
+        home / ".lima",
+        home / ".local" / "share" / "containers" / "podman" / "machine",
+        # systemd and the session bus, which start user services on request.
+        runtime / "systemd",
+        runtime / "bus",
+        Path("/run/dbus/system_bus_socket"),
+    ]
+    if os.environ.get("SCREENDIR"):
+        paths.append(Path(os.environ["SCREENDIR"]))
+    if os.environ.get("TMUX"):
+        paths.append(Path(os.environ["TMUX"].split(",")[0]))
+    for name in ("DOCKER_HOST", "CONTAINER_HOST"):
+        value = os.environ.get(name, "")
+        if value.startswith("unix://"):
+            paths.append(Path(value[len("unix://") :]))
+    paths = [path for path in paths if path.is_absolute()]
+    resolved = []
+    for path in paths:
+        try:
+            resolved.append(path.resolve())
+        except (OSError, RuntimeError):
+            pass
+    return list(dict.fromkeys([*paths, *resolved]))
+
+
 def _mach_deny(names) -> str:
     return "(deny mach-lookup " + " ".join(f"(global-name {_sb(name)})" for name in names) + ")"
 
@@ -164,12 +274,14 @@ def _seatbelt_profile(
     writable: list[Path],
     hidden: list[Path] = (),
     boundary=None,
-    git=None,
+    gits: list = (),
     write_denied: list[Path] = (),
+    write_anchors: list[Path] = (),
     git_guard: list[Path] = (),
     agent_socket: Path | None = None,
     proxy_port: int | None = None,
     allow_local: bool = False,
+    control_sockets: list[Path] = (),
 ) -> str:
     """Build a Seatbelt (SBPL) profile: read all, write only to allowed roots.
 
@@ -222,12 +334,17 @@ def _seatbelt_profile(
         lines.append(_mach_deny(_KEYCHAIN_SERVICES))
     if agent_socket is not None:
         lines.append(f"(deny network-outbound (literal {_sb(agent_socket)}))")
+    for path in control_sockets:
+        lines.append(f"(deny network-outbound (subpath {_sb(path)}))")
     for path in write_denied:
         lines.append(f"(deny file-write* (subpath {_sb(path)}))")
-    if git is not None:
+    for path in write_anchors:
+        # It exists (see pin_protected_paths) and must not be swapped for a copy.
+        lines.append(f"(deny file-write-unlink (literal {_sb(path)}))")
+    for git in gits:
         # Repository config and hooks make git run commands. SuperQode runs git
         # on the host after sandboxed work, so that work must not change them.
-        for path in git.protected:
+        for path in (*git.protected, *git.worktree_files()):
             lines.append(f"(deny file-write* (subpath {_sb(path)}))")
         for root in git.dirs:
             lines.append(
@@ -236,7 +353,7 @@ def _seatbelt_profile(
             )
             # The directory itself must stay put: moving it aside, editing the
             # copy and moving it back would step around the rules above.
-            for anchor in (root, root / "modules"):
+            for anchor in dict.fromkeys((root, root / "modules", *git.anchors())):
                 lines.append(f"(deny file-write-unlink (literal {_sb(anchor)}))")
     for path in git_guard:
         lines.append(f"(deny file-write* (subpath {_sb(path)}))")
@@ -262,6 +379,22 @@ def _agent_socket() -> Path | None:
         return Path(raw).resolve()
     except OSError:
         return Path(raw)
+
+
+def _pin_in_place(directories, inside=None) -> list[str]:
+    """bwrap arguments that bind writable *directories* onto themselves.
+
+    A mount point cannot be renamed aside and replaced by an edited copy. With
+    *inside*, only directories under one of those writable roots are bound:
+    the bind is read-write and must not open anything else.
+    """
+    argv: list[str] = []
+    for path in directories:
+        if inside is not None and not any(path.is_relative_to(root) for root in inside):
+            continue
+        if path.is_dir() and path.resolve() == path:
+            argv += ["--bind", str(path), str(path)]
+    return argv
 
 
 def _worker_runtime_roots(controller):
@@ -363,6 +496,8 @@ def build_sandboxed_argv(
     if mode is not None and normalize_mode(mode) is None:
         raise ValueError(f"Unknown sandbox mode {mode!r}")
     mode = normalize_mode(mode) or policy.mode
+    if policy.error:
+        raise SandboxUnavailable(policy.error)
     from superqode.factory.protection import worker_boundary
 
     boundary = worker_boundary()
@@ -390,19 +525,30 @@ def build_sandboxed_argv(
         allow_network = mode == MODE_WORKSPACE_WRITE
     cwd = Path(cwd)
     hidden = _denied_paths(policy, root, allow_read)
+    repositories = [root]
+    if mode == MODE_WORKSPACE_WRITE:
+        # A granted directory that is a repository of its own gets the same
+        # Git rules as the workspace.
+        repositories += [p for p in map(Path, extra_writable) if (p / ".git").exists()]
+        gits = [git_metadata(path) for path in repositories]
+        extra_writable = (*extra_writable, *(d for git in gits[1:] for d in git.dirs))
+    else:
+        gits = []
     writable = _writable_roots(root, mode, policy, extra_writable)
-    git = git_metadata(root) if mode == MODE_WORKSPACE_WRITE else None
-    if git is not None:
+    for git in gits:
         if backend == "bwrap":
             # bwrap can only protect a file that exists; see pin_commondir.
             git.pin_commondir()
         git.check_untampered()
+    pin_protected_paths(writable, files=backend == "bwrap")
     # Sandboxed work may not create the workspace's .git: host-side git would
     # then run whatever config it wrote there.
-    guard = workspace_git_guard(root) if git is not None else None
-    git_guard = [guard] if guard is not None else []
+    guards = [workspace_git_guard(path) for path in repositories] if gits else []
+    git_guard = [guard for guard in guards if guard is not None]
     write_denied = list(protected_write_paths())
+    write_anchors = list(protected_write_parents())
     agent_socket = _agent_socket()
+    control_sockets = _control_sockets()
 
     proxy, reason = None, ""
     if allow_network:
@@ -418,14 +564,16 @@ def build_sandboxed_argv(
             writable=writable,
             hidden=hidden,
             boundary=boundary,
-            git=git,
+            gits=gits,
             write_denied=write_denied,
+            write_anchors=write_anchors,
             git_guard=git_guard,
             agent_socket=agent_socket,
             proxy_port=proxy.port if proxy is not None else None,
             allow_local=policy.allow_local,
+            control_sockets=control_sockets,
         )
-        argv = ["sandbox-exec", "-p", profile]
+        argv = [SANDBOX_EXEC, "-p", profile]
         if proxy is not None:
             argv += _env_prefix(proxy.port, shell_argv)
         else:
@@ -443,7 +591,8 @@ def build_sandboxed_argv(
     # The host's temp directories are shared, not replaced by a private tmpfs:
     # tools hand files to sandboxed commands through them (a patch to apply, a
     # generated linter config), exactly as on macOS.
-    argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    argv = [_trusted_bwrap(writable), "--ro-bind", "/", "/"]
+    argv += ["--dev", "/dev", "--proc", "/proc"]
     for temp in ("/tmp", "/var/tmp"):
         if Path(temp).is_dir():
             argv += ["--bind", temp, temp]
@@ -451,6 +600,21 @@ def build_sandboxed_argv(
     # capabilities, and a new session so the child cannot push input into the
     # caller's terminal.
     argv += ["--unshare-pid", "--new-session", "--cap-drop", "ALL"]
+    resolved = str(root.resolve())
+    # Caches, user-granted roots, an agent's state directory and a custom
+    # TMPDIR, in both modes. The system temp roots are bound above. bwrap
+    # applies mounts in order, so everything that hides or protects a path
+    # comes after these.
+    for extra in writable:
+        text = str(extra)
+        if text in (resolved, "/tmp", "/var/tmp") or text.startswith("/private/"):
+            continue
+        # Existing directories and single files (an agent's state file).
+        # A path that does not exist yet cannot be bound; its parent stays
+        # read-only, so first-run state must be created outside the sandbox.
+        if extra.exists() and extra.resolve() == extra:
+            argv += ["--bind", text, text]
+    argv += _pin_in_place(write_anchors, writable)
     if boundary:
         worker, controller, _ = boundary
         argv += ["--unshare-user", "--unshare-ipc", "--unshare-uts"]
@@ -459,27 +623,16 @@ def build_sandboxed_argv(
             argv += ["--ro-bind", str(runtime), str(runtime)]
         argv += ["--ro-bind", str(worker), str(worker)]
     if mode == MODE_WORKSPACE_WRITE:
-        resolved = str(root.resolve())
         argv += ["--bind", resolved, resolved]
-        # Caches and user-granted roots. The temp roots are bound above.
-        for extra in writable:
-            text = str(extra)
-            if text in (resolved, "/tmp", "/var/tmp") or text.startswith("/private/"):
-                continue
-            # Existing directories and single files (an agent's state file).
-            # A path that does not exist yet cannot be bound; its parent stays
-            # read-only, so first-run state must be created outside the sandbox.
-            if extra.exists() and extra.resolve() == extra:
-                argv += ["--bind", text, text]
-    if git is not None:
-        for gitdir in git.dirs:
-            # Bound onto itself so it is a mount point: it cannot be renamed
-            # aside and replaced by an edited copy.
-            if gitdir.is_dir():
-                argv += ["--bind", str(gitdir), str(gitdir)]
+        argv += _pin_in_place(write_anchors, [root.resolve()])
+    # Every directory bind before the first read-only one: two checkouts of one
+    # repository share a git directory, and binding it again would expose it.
+    git_anchors = dict.fromkeys(anchor for git in gits for anchor in git.anchors())
+    argv += _pin_in_place(sorted(git_anchors, key=lambda path: len(path.parts)))
+    for git in gits:
         # Read-only over the writable binds above. Git replaces config by
         # renaming a lock file onto it, which a bind mount refuses.
-        protected = list(git.protected)
+        protected = [*git.protected, *git.worktree_files()]
         for gitdir in git.dirs:
             for module in submodule_git_dirs(gitdir):
                 protected += [
@@ -499,6 +652,17 @@ def build_sandboxed_argv(
             argv += ["--ro-bind", str(path), str(path)]
     if agent_socket is not None and agent_socket.exists():
         argv += ["--ro-bind", "/dev/null", str(agent_socket)]
+    for path in control_sockets:
+        # A socket that does not exist has no service behind it.
+        try:
+            if path.resolve() != path:
+                continue
+            if path.is_dir():
+                argv += ["--tmpfs", str(path)]
+            elif path.exists():
+                argv += ["--ro-bind", "/dev/null", str(path)]
+        except OSError:
+            continue
     if boundary:
         metadata = boundary[0] / ".git"
         argv += ["--ro-bind", str(metadata), str(metadata)]
@@ -611,11 +775,14 @@ def sandbox_status() -> dict:
     return {
         "mode": mode,
         "source": policy.source,
+        # Why commands are refused, when the reason is the configuration.
+        "error": policy.error,
         "backend": backend,
         "available": backend != "none",
-        "active": mode not in (MODE_OFF, MODE_DANGER) and backend != "none",
+        "active": policy.confined and backend != "none" and not policy.error,
         # Confinement is required but cannot be applied: commands are refused.
-        "blocked": mode not in (MODE_OFF, MODE_DANGER) and backend == "none",
+        "blocked": bool(policy.error) or (policy.confined and backend == "none"),
+        "help": policy.error or UNAVAILABLE_HELP,
         "deny_read": [str(path) for path in policy.deny_read],
         "writable": [str(path) for path in writable_roots(Path.cwd(), policy)],
         "allowed_hosts": list(policy.allowed_hosts),
@@ -706,13 +873,13 @@ def build_verification_argv(argv: list[str], *, candidate: Path, scratch: Path) 
                 f'(allow file-write* (subpath {json.dumps(str(scratch))}) (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd"))',
             ]
         )
-        return SandboxPlan(["sandbox-exec", "-p", profile, *argv], True, backend)
+        return SandboxPlan([SANDBOX_EXEC, "-p", profile, *argv], True, backend)
     # Mount only the interpreter, system libraries and the candidate. No / bind.
     readable.update(
         path for path in (Path("/lib"), Path("/lib64"), Path("/usr/lib")) if path.exists()
     )
     options = [
-        "bwrap",
+        _trusted_bwrap([candidate, scratch]),
         "--unshare-all",
         "--die-with-parent",
         "--new-session",
