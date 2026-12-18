@@ -8,10 +8,12 @@ connection to a local server.
 import http.server
 import socket
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from superqode.governance import governance_scope, load_governance
 from superqode.sandbox import egress_proxy, guarded_http
 from superqode.sandbox.policy import allow_host_for_session, set_session_mode
 from superqode.tools.base import ToolContext
@@ -233,3 +235,117 @@ def test_tls_connections_keep_the_host_name_for_verification(site, monkeypatch):
         connection.connect()
     assert seen == {"server_hostname": "allowed.test"}
     assert site.dialled == [(PUBLIC, 443)]
+
+
+# ------------------------------------------------ which policy a fetch is under
+
+
+FETCHERS = [FetchTool, WebFetchTool, DownloadTool]
+
+
+async def _refused(tool_class, ctx):
+    result = await tool_class().execute({"url": "http://other.test/f", "path": "f.txt"}, ctx)
+    return not result.success and "other.test is blocked" in result.error
+
+
+@pytest.mark.parametrize("tool_class", FETCHERS)
+async def test_fetch_tools_honour_a_governance_bundle_that_confines(site, ctx, tool_class):
+    set_session_mode("danger-full-access")
+    bundle = replace(load_governance(ctx.working_directory), sandbox="workspace-write")
+    with governance_scope(bundle):
+        assert await _refused(tool_class, ctx)
+    assert site.seen == []
+
+
+@pytest.mark.parametrize("tool_class", FETCHERS)
+async def test_fetch_tools_use_the_tools_own_project_config(site, ctx, tool_class):
+    set_session_mode("danger-full-access")
+    (ctx.working_directory / "superqode.yaml").write_text("sandbox:\n  mode: workspace-write\n")
+    assert await _refused(tool_class, ctx)
+    assert site.seen == []
+
+
+# ------------------------------------------------------ behind an outbound proxy
+
+
+@pytest.fixture
+def behind_proxy(site, monkeypatch):
+    """The local site plays the corporate proxy: it sees absolute URLs."""
+    for name in ("no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY", "https_proxy", "HTTPS_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{site.server_address[1]}")
+    return site
+
+
+async def test_fetch_lets_the_outbound_proxy_resolve_the_name(behind_proxy, ctx):
+    allow_host_for_session("only-proxy-resolves.test")
+    result = await FetchTool().execute({"url": "http://only-proxy-resolves.test/p"}, ctx)
+    assert result.success, result.error
+    assert "site-ok http://only-proxy-resolves.test/p" in result.output
+    assert behind_proxy.dialled == []  # never dialled directly
+
+
+@pytest.mark.parametrize("host", ["other.test", "rebind.test", "127.0.0.1", "metadata.internal"])
+async def test_an_outbound_proxy_does_not_loosen_the_check(behind_proxy, ctx, host):
+    allow_host_for_session("metadata.internal")
+    result = await FetchTool().execute({"url": f"http://{host}/p"}, ctx)
+    assert not result.success and behind_proxy.seen == []
+
+
+async def test_an_exempt_host_that_does_not_resolve_is_not_dialled(behind_proxy, ctx, monkeypatch):
+    monkeypatch.setenv("no_proxy", "exempt.test")
+    allow_host_for_session("exempt.test")
+    result = await FetchTool().execute({"url": "http://exempt.test/p"}, ctx)
+    assert not result.success and "could not be resolved" in result.error
+
+
+# --------------------------------------------- a destination swapped mid-download
+
+
+@pytest.mark.parametrize("swap", ["file", "directory"])
+async def test_download_is_not_redirected_by_a_link_planted_during_the_request(
+    site, ctx, tmp_path, monkeypatch, swap
+):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "victim.txt").write_text("original")
+    work = ctx.working_directory / "out"
+    work.mkdir()
+    real = guarded_http._connect
+
+    def plant_then_connect(address, timeout=None):
+        if swap == "file":
+            (work / "victim.txt").symlink_to(outside / "victim.txt")
+        else:
+            work.rmdir()
+            work.symlink_to(outside)
+        return real(address, timeout)
+
+    monkeypatch.setattr(guarded_http, "_connect", plant_then_connect)
+    # A bare mode where temp is not writable, or the target would be allowed.
+    monkeypatch.setattr("superqode.sandbox.policy.temp_roots", lambda: ())
+    result = await DownloadTool().execute(
+        {"url": "http://allowed.test/f", "path": "out/victim.txt"}, ctx
+    )
+    assert not result.success
+    assert (outside / "victim.txt").read_text() == "original"
+    assert [p.name for p in outside.iterdir()] == ["victim.txt"]
+
+
+async def test_download_replaces_a_file_whole_and_keeps_its_mode(site, ctx):
+    target = ctx.working_directory / "run.sh"
+    target.write_text("old")
+    target.chmod(0o755)
+    result = await DownloadTool().execute({"url": "http://allowed.test/new", "path": "run.sh"}, ctx)
+    assert result.success, result.error
+    assert target.read_text() == "site-ok /new" and target.stat().st_mode & 0o777 == 0o755
+    assert [p.name for p in ctx.working_directory.iterdir()] == ["run.sh"]
+
+
+async def test_an_oversized_download_leaves_the_old_file(site, ctx, monkeypatch):
+    (ctx.working_directory / "f").write_text("old")
+    monkeypatch.setattr(DownloadTool, "MAX_SIZE", 3)
+    result = await DownloadTool().execute({"url": "http://allowed.test/big", "path": "f"}, ctx)
+    assert not result.success and "maximum size" in result.error
+    assert (ctx.working_directory / "f").read_text() == "old"
+    assert len(list(ctx.working_directory.iterdir())) == 1

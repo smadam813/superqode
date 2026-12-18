@@ -97,7 +97,7 @@ unrestricted.
 How each backend enforces it:
 
 - **macOS (Seatbelt).** All network is denied except listening on local ports and outbound connections to the proxy's loopback port. Commands cannot resolve host names themselves. The proxy resolves them.
-- **Linux (Bubblewrap).** The command runs in its own network namespace (`--unshare-net`). The proxy's Unix socket is mounted into the sandbox, and a small forwarder inside the namespace relays `127.0.0.1:<port>` to it.
+- **Linux (Bubblewrap).** The command runs in its own network namespace (`--unshare-net`). The proxy's Unix socket is mounted into the sandbox, and a small forwarder inside the namespace relays `127.0.0.1:<port>` to it. SuperQode keeps these sockets in `~/.superqode/run/sandbox`, which every sandbox hides.
 
 A peer agent gets a proxy port of its own that also allows its vendor's hosts.
 Its sandbox permits that port alone.

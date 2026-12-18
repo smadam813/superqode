@@ -50,6 +50,36 @@ async def select_session_model(client, model: str) -> bool:
 
 class DesktopACPClient(ACPClient):
     host_edit_permission = None
+    _host_tools_socket = None
+
+    def _sandbox_loopback_ports(self):
+        """Reserve the host tool bridge's port before the agent starts.
+
+        The sandbox fixes what an agent may reach when it launches, and the
+        bridge only starts once the agent has said it supports one. The port
+        stays bound to this process until the client stops, so it can never
+        come to mean another program's server.
+        """
+        ports = super()._sandbox_loopback_ports()
+        if self.protocol_version != 2 or not self.allow_host_tools:
+            return ports
+        if self._host_tools_socket is None:
+            from .acp_mcp import bind_loopback
+
+            self._host_tools_socket = bind_loopback()
+        return (*ports, self._host_tools_socket.getsockname()[1])
+
+    def host_tools_socket(self):
+        """A handle on the reserved port for one bridge, which closes it."""
+        return self._host_tools_socket.dup() if self._host_tools_socket is not None else None
+
+    async def stop(self):
+        try:
+            await super().stop()
+        finally:
+            reserved, self._host_tools_socket = self._host_tools_socket, None
+            if reserved is not None:
+                reserved.close()
 
     async def _host_permission(self, options, subject):
         if self.on_permission_request is None:
@@ -479,7 +509,9 @@ async def run_acp(request, directory, emit, secrets):
         if capability(client.get_agent_capabilities(), "session", "mcp", "http"):
             from .acp_mcp import HostMcpBridge
 
-            bridge = HostMcpBridge(root, host_edit_permission, terminals)
+            bridge = HostMcpBridge(
+                root, host_edit_permission, terminals, client.host_tools_socket()
+            )
             client.host_mcp_servers = [await bridge.start()]
             secrets.append(bridge.token)
         else:
@@ -503,6 +535,15 @@ async def run_acp(request, directory, emit, secrets):
             part.strip() for part in raw_add_dirs.split(os.pathsep) if part.strip()
         ]
 
+    local_ports = ()
+    if request.get("_local_harness"):
+        from superqode.sandbox.published_port import loopback_port
+
+        from .local_harnesses import ENDPOINTS
+
+        # The model server the user picked is on this machine's loopback.
+        local_ports = (loopback_port(ENDPOINTS[request["_local_harness"]["engine"]]),)
+
     client = DesktopACPClient(
         root,
         route["command"],
@@ -510,6 +551,7 @@ async def run_acp(request, directory, emit, secrets):
         model=request.get("model") or None,
         subscription_vendor=route.get("subscription_vendor"),
         extra_env=route.get("extra_env"),
+        loopback_ports=local_ports,
         additional_directories=additional_directories,
         traffic_log_enabled=False,
         resume_session_id=request.get("session_id"),

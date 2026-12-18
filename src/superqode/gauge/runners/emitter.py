@@ -142,13 +142,15 @@ def run_verification_suite(
         "security": run_security_checks,
     }
     try:
-        with AppRuntime(root_path, config.target):
+        with AppRuntime(root_path, config.target) as app:
             for name in required:
                 suite = getattr(config, name)
                 if name == "mobile":
                     result = runners[name](root_path, suite, out_dir)
                 else:
-                    result = runners[name](root_path, config.target.base_url, suite, out_dir)
+                    result = runners[name](
+                        root_path, config.target.base_url, suite, out_dir, app.loopback_ports
+                    )
                 layers.append(result)
     except (OSError, RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
         present = {layer.measure_id for layer in layers}

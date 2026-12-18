@@ -4,15 +4,28 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
 import subprocess
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
+from superqode.sandbox.published_port import PublishedPort, loopback_port
 from superqode.sandbox.spawn import sandboxed_popen
 
 from .config import TargetConfig
+
+
+def _in_use(port: int) -> bool:
+    """Whether something already answers on this loopback port."""
+    for host in ("127.0.0.1", "::1"):
+        try:
+            socket.create_connection((host, port), timeout=1).close()
+            return True
+        except OSError:
+            continue
+    return False
 
 
 class AppRuntime:
@@ -22,23 +35,37 @@ class AppRuntime:
         self.root = Path(root).resolve()
         self.target = target
         self._proc: subprocess.Popen[bytes] | None = None
+        self._published: PublishedPort | None = None
+        #: Loopback ports the suite commands may connect to: the app's own.
+        self.loopback_ports: tuple[int, ...] = ()
 
     def __enter__(self) -> "AppRuntime":
         if not self.target.start_command.strip():
             return self
 
         # The start command comes from the project's verify.yaml: confine it to
-        # the project. It keeps network access because it has to serve the
-        # loopback address the layers call. SandboxUnavailable is a
+        # the project. The layers and suite commands call it on loopback, so
+        # its port is published to the host and opened to those commands. The
+        # same file names the port, so one that already has a server behind it
+        # is not the app's and is never opened. SandboxUnavailable is a
         # RuntimeError, which the verification run records as a failed layer.
-        self._proc = sandboxed_popen(
-            self.target.start_command,
-            self.root,
-            extra_env=self.target.env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        port = loopback_port(self.target.base_url) or loopback_port(self.target.health_url)
+        if port is not None and not _in_use(port):
+            self._published = PublishedPort(port)
+            self.loopback_ports = (port,)
+        try:
+            self._proc = sandboxed_popen(
+                self.target.start_command,
+                self.root,
+                extra_env=self.target.env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                publish=self._published,
+            )
+        except BaseException:
+            self._stop()  # release the published port
+            raise
 
         health_url = self.target.health_url or self.target.base_url
         if health_url:
@@ -74,6 +101,10 @@ class AppRuntime:
         )
 
     def _stop(self) -> None:
+        published, self._published = self._published, None
+        self.loopback_ports = ()
+        if published is not None:
+            published.close()
         if self._proc is None:
             return
         if self._proc.poll() is None:

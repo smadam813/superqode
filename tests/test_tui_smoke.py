@@ -9049,7 +9049,8 @@ def test_fresh_acp_switch_resets_warm_session_before_sending(monkeypatch, backgr
         str(Path.cwd()),
         "opencode acp",
         "opencode/model",
-        (),
+        (),  # extra environment
+        (),  # loopback ports
         "auto" if background else "v1",
     )
     app._pending_acp_fresh_target = "opencode"

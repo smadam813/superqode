@@ -146,6 +146,24 @@ async def test_host_mcp_requires_auth_and_preserves_root_and_approval(tmp_path):
         await bridge.close()
 
 
+async def test_the_agents_sandbox_is_opened_to_the_bridge_port_only(tmp_path):
+    """The port is fixed before launch and stays this process's until stop."""
+    client = DesktopACPClient(tmp_path, "unused", protocol_version=2, loopback_ports=(11434,))
+    model, port = client._sandbox_loopback_ports()
+    assert model == 11434 and client._sandbox_loopback_ports() == (11434, port)
+    for _ in range(2):  # a reconnect starts a second bridge on the same port
+        bridge = HostMcpBridge(tmp_path, None, None, client.host_tools_socket())
+        config = await bridge.start()
+        assert config["url"] == f"http://127.0.0.1:{port}/mcp"
+        async with httpx.AsyncClient(trust_env=False) as http:
+            assert (await http.post(config["url"], json={})).status_code == 401
+        await bridge.close()
+    await client.stop()
+    assert client.host_tools_socket() is None
+    v1 = DesktopACPClient(tmp_path, "unused", protocol_version=1)
+    assert v1._sandbox_loopback_ports() == () and v1.host_tools_socket() is None
+
+
 def test_whole_response_snapshots_replace_in_saved_transcript():
     def event(name, value):
         return {"type": "harness_event", "data": {"event": name, "payload": value}}
