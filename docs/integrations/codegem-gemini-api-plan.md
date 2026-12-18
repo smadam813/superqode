@@ -381,7 +381,7 @@ disabled without affecting ordinary creation tools.
 
 ## Execution and cost boundaries
 
-CodeGem currently uses host process permissions and `approval_profile: none`.
+CodeGem currently has no approval prompts (`approval_profile: none`); its tools run under the OS sandbox.
 The managed helper provides validation, accounting, and predictable behavior;
 it does not turn existing `bash`/`python` into an OS sandbox. Its limits apply
 to helper-issued work, not arbitrary direct API calls from the host shell.

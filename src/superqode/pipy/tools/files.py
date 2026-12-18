@@ -1,9 +1,10 @@
 """The read, write and edit tools.
 
 Ported from ``packages/coding-agent/src/core/tools/`` of earendil-works/pi
-(MIT). These execute directly against the filesystem with the permissions of
-the process, exactly as pi does. There is no approval manager and no sandbox in
-this path by design; see ``superqode/pipy/permissions.py``.
+(MIT). These execute directly against the filesystem with no approval manager,
+as pi does. Paths are checked against the session's isolation policy
+(``superqode.sandbox.policy``), so credential locations cannot be read and
+writes stay inside the writable roots; see ``superqode/pipy/permissions.py``.
 """
 
 from __future__ import annotations

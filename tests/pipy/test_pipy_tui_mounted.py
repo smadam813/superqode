@@ -101,8 +101,8 @@ async def test_the_picker_offers_pipy_with_its_warning():
         await pilot.pause()
 
         rendered = "\n".join(line.text for line in log.lines)
-        assert "Pure host permissions" in rendered
-        assert "no sandbox" in rendered
+        assert "No approval prompts" in rendered
+        assert "OS sandbox still applies" in rendered
 
 
 async def test_selecting_pipy_routes_through_the_harness_kernel(stub_pipy):
