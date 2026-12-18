@@ -9,6 +9,19 @@ from superqode.codegem.tools import create_tools
 from superqode.pipy.signals import AbortController
 
 
+def _exit_ends_background_jobs() -> bool:
+    """True where the sandbox gives each command its own process namespace.
+
+    Under Bubblewrap the namespace ends when the command's shell exits, which
+    kills a job it left in the background. ``cmd &`` then returns at once
+    instead of holding the output pipe open until Stop or the deadline. The
+    property these tests protect is unchanged: the descendant never survives.
+    """
+    from superqode.sandbox.local_sandbox import _backend_for_platform
+
+    return _backend_for_platform() == "bwrap"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process group contract")
 @pytest.mark.parametrize("close_output", [False, True])
 async def test_codegem_stop_covers_process_and_output_lifetimes(tmp_path, close_output):
@@ -24,8 +37,11 @@ async def test_codegem_stop_covers_process_and_output_lifetimes(tmp_path, close_
     )
     await asyncio.sleep(0.2)
     controller.abort()
-    with pytest.raises(RuntimeError, match="aborted"):
-        await asyncio.wait_for(running, timeout=2)
+    if _exit_ends_background_jobs() and not close_output:
+        await asyncio.wait_for(asyncio.gather(running, return_exceptions=True), timeout=2)
+    else:
+        with pytest.raises(RuntimeError, match="aborted"):
+            await asyncio.wait_for(running, timeout=2)
     await asyncio.sleep(0.8)
     assert not marker.exists(), "Descendant survived Stop"
 
@@ -47,7 +63,9 @@ async def test_process_deadline_and_task_cancel_reap_descendants(tmp_path, route
     running = asyncio.create_task(
         tool.execute("stop", {"command": command, "timeout": 0.15 if stop == "timeout" else 3})
     )
-    if stop == "task-cancel":
+    if _exit_ends_background_jobs():
+        await asyncio.wait_for(asyncio.gather(running, return_exceptions=True), timeout=2)
+    elif stop == "task-cancel":
         await asyncio.sleep(0.15)
         running.cancel()
         with pytest.raises(asyncio.CancelledError):
