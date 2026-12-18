@@ -80,4 +80,6 @@ async def test_mounted_tui_diagnostics_command_renders_result(tmp_path: Path, mo
 
         rendered = "\n".join(line.text for line in log.lines)
         assert "Diagnostics for broken.py" in rendered
-        assert "broken.py:1:" in rendered
+        # The absolute path can wrap at any column, depending on how long the
+        # temp directory is, so look for the location with wraps removed.
+        assert "broken.py:1:" in rendered.replace("\n", "")
