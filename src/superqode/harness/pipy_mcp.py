@@ -97,6 +97,10 @@ class PiPyMCPTools:
             instance.sources, instance.errors = resolution.sources, resolution.errors
             return instance
         manager = await MCPClientManager().__aenter__()
+        # The sandbox workspace for stdio servers, and where each declaration
+        # came from (decides whether a server's own ``cwd`` is trusted).
+        manager.project_dir = Path(cwd).expanduser() if cwd else Path.cwd()
+        manager.config_sources.update(resolution.sources)
         instance = cls(manager)
         instance.sources, instance.errors = resolution.sources, resolution.errors
         try:

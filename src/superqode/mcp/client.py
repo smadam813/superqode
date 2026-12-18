@@ -12,6 +12,7 @@ import tempfile
 import webbrowser
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from mcp.types import LATEST_PROTOCOL_VERSION
@@ -27,6 +28,8 @@ from superqode.mcp.config import (
     load_mcp_config,
     resolve_mcp_config,
 )
+from superqode.sandbox.policy import SandboxUnavailable
+from superqode.sandbox.spawn import wrap_command
 from superqode.mcp.types import (
     MCPTool,
     MCPResource,
@@ -50,6 +53,13 @@ logger = logging.getLogger(__name__)
 
 # Protocol versions come from the installed MCP Python SDK. Tasks (SEP-2663)
 # and MCP Events stay on that SDK; this client does not implement them.
+
+
+def _resolved_dir(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path.absolute()
 
 
 class MCPConnectionState(Enum):
@@ -143,6 +153,9 @@ class MCPClientManager:
         self._server_configs: dict[str, MCPServerConfig] = {}
         self.config_sources: dict[str, str] = {}
         self.config_errors: list[str] = []
+        # The project this manager serves: the sandbox workspace for stdio
+        # servers. None means the process working directory at spawn time.
+        self.project_dir: Path | None = None
         self._exit_stack: contextlib.AsyncExitStack | None = None
 
         # Callbacks
@@ -181,6 +194,7 @@ class MCPClientManager:
         resolution = resolve_mcp_config({"mcp_config": str(config_path)} if config_path else {})
         self._server_configs = resolution.servers
         self.config_sources, self.config_errors = resolution.sources, resolution.errors
+        self.project_dir = Path.cwd()
         logger.info(f"Loaded {len(self._server_configs)} MCP server configurations")
 
     async def reload_config(self, runtime_config=None, *, cwd=None):
@@ -191,7 +205,55 @@ class MCPClientManager:
                 await self.disconnect(sid)
         self._server_configs = resolution.servers
         self.config_sources, self.config_errors = resolution.sources, resolution.errors
+        self.project_dir = Path(cwd).expanduser() if cwd else Path.cwd()
         return resolution
+
+    def _stdio_workspace(self, server_id: str, config: MCPStdioConfig) -> Path:
+        """The directory a stdio server may write to inside the sandbox.
+
+        That is the server's own ``cwd`` when it lies inside the project, or
+        when the server was declared in the user's own configuration files.
+        A ``cwd`` from any other source (a project's ``.superqode/mcp.json``, a
+        harness spec, an ACP client) cannot move the writable root outside the
+        project: the server still starts there, confined to the project.
+        """
+        project = _resolved_dir(self.project_dir or Path.cwd())
+        if not config.cwd:
+            return project
+        cwd = _resolved_dir(Path(config.cwd).expanduser())
+        if cwd.is_relative_to(project):
+            return cwd
+        source = self.config_sources.get(server_id, "")
+        home = Path.home()
+        user_dirs = {
+            _resolved_dir(home / ".config" / "superqode"),
+            _resolved_dir(home / ".superqode"),
+        }
+        if source and _resolved_dir(Path(source).expanduser().parent) in user_dirs:
+            return cwd
+        return project
+
+    def _stdio_parameters(self, server_id: str, config: MCPStdioConfig) -> dict[str, Any]:
+        """Spawn parameters for a stdio server, wrapped by the OS sandbox.
+
+        Raises SandboxUnavailable when the isolation policy requires
+        confinement and this host has no backend: the server is not started.
+        """
+        try:
+            command, args = wrap_command(
+                config.command, config.args, self._stdio_workspace(server_id, config)
+            )
+        except SandboxUnavailable as exc:
+            raise SandboxUnavailable(f"MCP server {server_id!r} was not started. {exc}") from exc
+        # The SDK merges this into its own short list of inherited variables
+        # (PATH, HOME, ...), so a server sees that list plus exactly what its
+        # config declares, and nothing else from the parent environment.
+        return {
+            "command": command,
+            "args": args,
+            "env": dict(config.env) if config.env else None,
+            "cwd": config.cwd,
+        }
 
     def add_server(self, config: MCPServerConfig) -> None:
         """Add a server configuration."""
@@ -430,12 +492,7 @@ class MCPClientManager:
         try:
             # Create transport based on config type
             if isinstance(config, MCPStdioConfig):
-                server_params = StdioServerParameters(
-                    command=config.command,
-                    args=config.args,
-                    env=config.env if config.env else None,
-                    cwd=config.cwd,
-                )
+                server_params = StdioServerParameters(**self._stdio_parameters(server_id, config))
                 # Server banners and logs must never overwrite Textual's screen.
                 # Keep stderr separate from JSON-RPC stdout without another
                 # background task or an unbounded in-memory log buffer.
@@ -882,15 +939,18 @@ class MCPClientManager:
 
         connection = self._connections.get(server_id)
         if not connection or connection.state != MCPConnectionState.CONNECTED:
+            not_connected = f"Not connected to server: {server_id}"
+            if connection and connection.error_message:
+                not_connected = f"{not_connected} ({connection.error_message})"
             _record_mcp_span(
                 is_error=True,
                 error_type="not_connected",
-                error_message=f"Not connected to server: {server_id}",
+                error_message=not_connected,
             )
             return MCPToolResult(
                 content=[],
                 is_error=True,
-                error_message=f"Not connected to server: {server_id}",
+                error_message=not_connected,
             )
 
         cfg = connection.server_config
