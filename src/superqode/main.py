@@ -755,8 +755,11 @@ class SuperQodeGroup(click.Group):
         # renderers, or command implementations. Execution loads only its route.
         rows = []
         limit = formatter.width - 6 - max(map(len, self.list_commands(ctx)), default=0)
+        lazy = getattr(self, "lazy_commands", {})
         for name in self.list_commands(ctx):
-            if name in self.commands:
+            # A lazy command keeps its registered summary after it is loaded,
+            # so the listing does not depend on what was imported earlier.
+            if name in self.commands and name not in lazy:
                 command = self.commands[name]
                 if not command.hidden:
                     rows.append((name, command.get_short_help_str(limit)))
