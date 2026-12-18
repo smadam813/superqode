@@ -52,6 +52,37 @@ DEFAULT_CACHE_ROOTS = (
 
 _TEMP_ROOTS = ("/tmp", "/private/tmp", "/private/var/folders", "/var/tmp")
 
+#: Never writable, even inside a writable root: user-level configuration that
+#: SuperQode trusts (it can turn the sandbox off or start servers).
+PROTECTED_WRITE_PATHS = (
+    ".superqode.yaml",
+    ".superqode/mcp.json",
+    ".superqode/agents",
+    ".superqode/superqode.yaml",
+)
+
+
+def protected_write_paths() -> tuple[Path, ...]:
+    home = Path.home()
+    paths = [home / name for name in PROTECTED_WRITE_PATHS]
+    return tuple(dict.fromkeys([*paths, *(_safe_resolve(path) for path in paths)]))
+
+
+def harden_host_git() -> None:
+    """Stop this process's own git calls from running a workspace's fsmonitor.
+
+    SuperQode runs ``git status`` on the host after sandboxed work. Repository
+    config is write-protected inside the sandbox, but this removes the one
+    setting that runs a command on a plain status, in case a repository
+    arrives already hostile. Uses git's environment config, which outranks
+    repository config and is inherited by every git child process.
+    """
+    if "GIT_CONFIG_COUNT" in os.environ:
+        return
+    os.environ["GIT_CONFIG_COUNT"] = "1"
+    os.environ["GIT_CONFIG_KEY_0"] = "core.fsmonitor"
+    os.environ["GIT_CONFIG_VALUE_0"] = "false"
+
 
 class SandboxViolation(PermissionError):
     """A tool tried to touch a path the isolation policy does not allow."""
@@ -287,6 +318,33 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
+def _identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino)
+
+
+def _denied_by(target: Path, denied: Iterable[Path]) -> bool:
+    """True when *target* is one of *denied* or inside one.
+
+    Compared by path and by file identity. Identity catches spellings the
+    string comparison misses: another letter case on a case-insensitive
+    volume, or macOS's ``/System/Volumes/Data`` alias of the same directory.
+    """
+    denied = tuple(denied)
+    if any(_is_within(target, root) for root in denied):
+        return True
+    identities = {identity for identity in map(_identity, denied) if identity}
+    if not identities:
+        return False
+    for candidate in (target, *target.parents):
+        if _identity(candidate) in identities:
+            return True
+    return False
+
+
 def temp_roots() -> tuple[Path, ...]:
     roots = [Path(root) for root in _TEMP_ROOTS]
     for raw in (os.environ.get("TMPDIR"), tempfile.gettempdir()):
@@ -333,6 +391,38 @@ class GitMetadata:
     dirs: tuple[Path, ...] = ()
     protected: tuple[Path, ...] = ()
 
+    def check_untampered(self) -> None:
+        """Refuse to continue when an ordinary repository has grown pointer files.
+
+        ``commondir`` and ``gitdir`` belong only in a linked worktree's entry.
+        In a plain ``.git`` they redirect git to another directory's config.
+        macOS denies creating them; Linux mounts cannot, so this catches it
+        before the next command runs.
+        """
+        if len(self.dirs) != 1:
+            return
+        for name in ("commondir", "gitdir"):
+            path = self.dirs[0] / name
+            if path.exists() or path.is_symlink():
+                raise SandboxViolation(
+                    f"{path} should not exist in this repository. It redirects git to another "
+                    "directory's configuration and was probably written by an earlier command. "
+                    "Inspect and remove it before running git here."
+                )
+
+    def guards(self, target: Path, workspace: Path) -> bool:
+        """True when writing *target* would create or replace a git directory.
+
+        That is any of the repository's git directories themselves, and the
+        workspace's own ``.git`` whenever it is not already a real directory:
+        creating one there would hand host-side git a config of the sandboxed
+        work's choosing, even inside a larger repository.
+        """
+        if any(target == root for root in self.dirs):
+            return True
+        guard = workspace_git_guard(workspace)
+        return guard is not None and _is_within(target, guard)
+
     def protects(self, target: Path) -> bool:
         for path in self.protected:
             if _is_within(target, path):
@@ -351,6 +441,14 @@ _GIT_CONFIG_NAMES = ("config", "config.worktree")
 # worktree's repository lives. They decide what is writable, so sandboxed work
 # must not be able to rewrite them.
 _GIT_PROTECTED_NAMES = (*_GIT_CONFIG_NAMES, "hooks", "commondir", "gitdir")
+
+
+def workspace_git_guard(workspace: Path | str) -> Path | None:
+    """The workspace's ``.git`` path when sandboxed work must not write it."""
+    marker = _safe_resolve(Path(workspace)) / ".git"
+    if marker.is_dir() and not marker.is_symlink():
+        return None
+    return marker
 
 
 def _linked_git_dirs(marker: Path) -> list[Path]:
@@ -392,6 +490,10 @@ def git_metadata(cwd: Path | str) -> GitMetadata:
         return GitMetadata()
     for directory in (start, *start.parents):
         marker = directory / ".git"
+        if marker.is_symlink():
+            # A link is one rename away for sandboxed work; following it would
+            # make wherever it points writable.
+            return GitMetadata()
         if marker.is_dir():
             dirs = [marker]
         elif marker.is_file():
@@ -421,11 +523,10 @@ def confine_read(path: Path | str, cwd: Path | str | None = None) -> Path:
     policy = resolve_policy(cwd)
     if not policy.confined:
         return target
-    for denied in policy.deny_read:
-        if _is_within(target, denied):
-            raise SandboxViolation(
-                f"Sandbox policy denies reading {target}: it is a protected credential location."
-            )
+    if _denied_by(target, policy.deny_read):
+        raise SandboxViolation(
+            f"Sandbox policy denies reading {target}: it is a protected credential location."
+        )
     return target
 
 
@@ -435,15 +536,25 @@ def confine_write(path: Path | str, cwd: Path | str) -> Path:
     policy = resolve_policy(cwd)
     if not policy.confined:
         return target
-    for denied in policy.deny_read:
-        if _is_within(target, denied):
-            raise SandboxViolation(
-                f"Sandbox policy denies writing {target}: it is a protected credential location."
-            )
-    if git_metadata(cwd).protects(target):
+    if _denied_by(target, policy.deny_read):
+        raise SandboxViolation(
+            f"Sandbox policy denies writing {target}: it is a protected credential location."
+        )
+    if _denied_by(target, protected_write_paths()):
+        raise SandboxViolation(
+            f"Sandbox policy denies writing {target}: it is user-level configuration that "
+            "SuperQode trusts."
+        )
+    git = git_metadata(cwd)
+    if git.protects(target):
         raise SandboxViolation(
             f"Sandbox policy denies writing {target}: repository git config and hooks are "
             "protected because git runs them as commands."
+        )
+    if policy.mode == MODE_WORKSPACE_WRITE and git.guards(target, Path(cwd)):
+        raise SandboxViolation(
+            f"Sandbox policy denies replacing {target}: sandboxed work may not create, move or "
+            "replace the workspace's git directory."
         )
     for root in writable_roots(cwd, policy):
         if _is_within(target, root) or _is_within(target, _safe_resolve(root)):

@@ -37,6 +37,11 @@ def test_env_filter_secrets(monkeypatch):
         "AWS_SECRET_ACCESS_KEY": "k",
         "HOME": "/Users/x",
         "SSH_AUTH_SOCK": "/tmp/agent.sock",
+        "GIT_AUTHOR_NAME": "Dev",
+        "TOKENIZERS_PARALLELISM": "false",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.fsmonitor",
+        "GIT_CONFIG_VALUE_0": "false",
     }
     filtered = build_shell_env(base)
     assert filtered is not None
@@ -45,7 +50,11 @@ def test_env_filter_secrets(monkeypatch):
     assert "MY_TOKEN" not in filtered
     assert "DB_PASSWORD" not in filtered
     assert "AWS_SECRET_ACCESS_KEY" not in filtered
-    assert "SSH_AUTH_SOCK" in filtered  # always kept
+    # The agent behind this socket signs with every loaded key, so it is
+    # withheld unless the user lists it in SUPERQODE_SHELL_ENV_ALLOW.
+    assert "SSH_AUTH_SOCK" not in filtered
+    for name in ("GIT_AUTHOR_NAME", "TOKENIZERS_PARALLELISM", "GIT_CONFIG_KEY_0"):
+        assert name in filtered
 
 
 def test_env_allowlist(monkeypatch):

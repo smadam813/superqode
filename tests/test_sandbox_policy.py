@@ -252,3 +252,39 @@ def test_worktree_pointer_files_are_write_protected(home, tmp_path):
     for name in ("commondir", "gitdir"):
         with pytest.raises(SandboxViolation):
             confine_write(gitdir / name, worktree)
+
+
+def test_reads_are_denied_under_another_spelling_of_the_same_directory(home, project, tmp_path):
+    secret = home / ".ssh"
+    secret.mkdir()
+    (secret / "id_rsa").write_text("k")
+    shouted = home / ".SSH"
+    if not shouted.exists():
+        pytest.skip("case-sensitive filesystem")
+    with pytest.raises(SandboxViolation):
+        confine_read(shouted / "id_rsa", project)
+
+
+def test_user_configuration_is_never_writable(home, tmp_path, monkeypatch):
+    # Even when the workspace is the home directory itself.
+    for name in (".superqode.yaml", ".superqode/mcp.json", ".superqode/agents/x.toml"):
+        with pytest.raises(SandboxViolation):
+            confine_write(home / name, home)
+
+
+def test_a_git_symlink_is_not_followed(home, project, tmp_path):
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (project / ".git").symlink_to(target)
+    assert policy.git_metadata(project) == policy.GitMetadata()
+    assert target not in writable_roots(project)
+
+
+def test_the_git_directory_itself_cannot_be_replaced(home, project):
+    _repo(project)
+    with pytest.raises(SandboxViolation):
+        confine_write(project / ".git", project)
+    bare = project.parent / "bare"
+    bare.mkdir()
+    with pytest.raises(SandboxViolation):
+        confine_write(bare / ".git" / "config", bare)

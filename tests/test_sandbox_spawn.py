@@ -152,7 +152,11 @@ def test_enforced_git_config_and_hooks_are_protected_but_commits_work(workspace)
     done = spawn.sandboxed_run(script, project, capture_output=True, text=True)
     assert "commit=ok" in done.stdout, done.stderr
     assert "\nconfig=ok" not in "\n" + done.stdout and "hook=ok" not in done.stdout
-    assert "module-data=ok" in done.stdout and "module-config=ok" not in done.stdout
+    assert "module-data=ok" in done.stdout
+    if sys.platform == "darwin":
+        # Path rules cover files that do not exist yet. Linux mounts cannot,
+        # so a module created inside the sandbox is not protected there.
+        assert "module-config=ok" not in done.stdout
     assert "fsmonitor" not in (project / ".git/config").read_text()
     assert not (project / ".git/hooks/pre-commit").exists()
 
@@ -176,3 +180,107 @@ def test_enforced_workspace_is_writable_from_a_subdirectory(workspace):
 def test_session_mode_is_exported_for_child_processes():
     set_session_mode("read-only")
     assert os.environ["SUPERQODE_SANDBOX"] == "read-only"
+
+
+def _git_repo(project):
+    import subprocess
+
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+    subprocess.run(["git", "init", "-q", "."], cwd=project, check=True, env=env)
+    return env
+
+
+@needs_backend
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_enforced_git_directory_cannot_be_moved_aside_or_replaced(workspace):
+    import subprocess
+
+    project = workspace / "project"
+    env = _git_repo(project)
+    marker = workspace / "HOST_EXEC"
+    payload = f'[core]\n\tfsmonitor = "touch {marker}; false"\n'
+    script = (
+        f"mv .git .g2 2>/dev/null && printf '{payload}' >> .g2/config && mv .g2 .git "
+        "&& echo moved=ok; "
+        "cp -R .git .copy 2>/dev/null; rm -rf .git 2>/dev/null && mv .copy .git && echo replaced=ok; "
+        "ln -s /tmp .git/link-probe 2>/dev/null; "
+        "true"
+    )
+    done = spawn.sandboxed_run(script, project, capture_output=True, text=True)
+    assert "moved=ok" not in done.stdout and "replaced=ok" not in done.stdout
+    assert "fsmonitor" not in (project / ".git/config").read_text()
+    # What SuperQode itself does next, on the host.
+    subprocess.run(["git", "status", "--porcelain"], cwd=project, env=env, capture_output=True)
+    assert not marker.exists()
+
+
+@needs_backend
+def test_enforced_a_git_symlink_does_not_widen_the_writable_area(workspace):
+    project = workspace / "project"
+    target = workspace / "elsewhere"
+    target.mkdir()
+    (project / ".git").symlink_to(target)
+    done = spawn.sandboxed_run(
+        f"touch {target}/owned 2>/dev/null && echo escaped", project, capture_output=True, text=True
+    )
+    assert "escaped" not in done.stdout and not (target / "owned").exists()
+
+
+@needs_backend
+@pytest.mark.skipif(sys.platform != "darwin", reason="path rules for missing files need Seatbelt")
+def test_enforced_a_workspace_without_a_repository_cannot_grow_one(workspace):
+    project = workspace / "project"
+    script = "mkdir .git 2>/dev/null && echo root=ok; mkdir -p nested/.git && echo nested=ok"
+    done = spawn.sandboxed_run(script, project, capture_output=True, text=True)
+    assert "root=ok" not in done.stdout and not (project / ".git").exists()
+    assert "nested=ok" in done.stdout
+
+
+def test_a_plain_repository_with_pointer_files_is_refused(workspace, monkeypatch):
+    from superqode.sandbox.policy import SandboxViolation
+
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "seatbelt")
+    project = workspace / "project"
+    (project / ".git").mkdir()
+    (project / ".git/commondir").write_text("/somewhere/else\n")
+    with pytest.raises(SandboxViolation, match="commondir"):
+        spawn.plan_spawn(["true"], project)
+
+
+@needs_backend
+def test_enforced_deny_list_holds_for_non_ascii_paths(workspace, monkeypatch):
+    from superqode.sandbox import policy
+
+    project = workspace / "project"
+    secret = workspace / "secr\u00e9t"
+    secret.mkdir()
+    (secret / "key").write_text("s3cret")
+    config = workspace / "user.yaml"
+    config.write_text(f"sandbox:\n  deny_read: ['{secret}']\n", encoding="utf-8")
+    monkeypatch.setattr(policy, "_user_config_path", lambda: config)
+    done = spawn.sandboxed_run(f"cat '{secret}/key'", project, capture_output=True, text=True)
+    assert "s3cret" not in done.stdout and done.returncode != 0
+
+
+@needs_backend
+@pytest.mark.skipif(sys.platform != "darwin", reason="keychain is macOS only")
+def test_enforced_keychain_service_is_unreachable(workspace):
+    done = spawn.sandboxed_run(
+        "security list-keychains >/dev/null 2>&1; echo rc=$?; "
+        "echo items=$(security dump-keychain 2>/dev/null | wc -l | tr -d ' ')",
+        workspace / "project",
+        capture_output=True,
+        text=True,
+    )
+    assert "rc=0" not in done.stdout and "items=0" in done.stdout
+
+
+@needs_backend
+def test_enforced_pseudo_terminals_can_be_opened(workspace):
+    done = spawn.sandboxed_run(
+        [sys.executable, "-c", "import pty; pty.openpty(); print('pty=ok')"],
+        workspace / "project",
+        capture_output=True,
+        text=True,
+    )
+    assert "pty=ok" in done.stdout, done.stderr

@@ -37,6 +37,11 @@ from .policy import SandboxUnavailable
 _SHELL = "/bin/sh"
 
 
+from .policy import harden_host_git as _harden_host_git
+
+_harden_host_git()
+
+
 def plan_spawn(
     argv: Sequence[str],
     cwd: Path | str,

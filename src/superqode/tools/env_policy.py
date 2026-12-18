@@ -29,22 +29,28 @@ ALLOW_ENV = "SUPERQODE_SHELL_ENV_ALLOW"
 DEFAULT_POLICY = "filter-secrets"
 
 _SECRET_NAME_RE = re.compile(
-    r"(API_?KEY|ACCESS_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_?KEY|AUTH"
+    # AUTH and AUTHORIZATION but not AUTHOR (GIT_AUTHOR_NAME); TOKEN but not TOKENIZERS_*.
+    r"(API_?KEY|ACCESS_?KEY|SECRET|TOKEN(?!IZ)|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_?KEY|AUTH(?!OR(?:_|$))"
     # A bare KEY word (STRIPE_KEY, KEY_FILE) but not KEYBOARD or MONKEY.
     r"|(?:^|_)KEYS?(?:_|$))",
     re.IGNORECASE,
 )
 
-# Never filtered: these aren't credentials even though they match patterns
-# loosely, or the toolchain breaks without them.
-_ALWAYS_KEEP = {
-    "SSH_AUTH_SOCK",  # agent socket path, not a secret value
-}
+# Names kept even though they match the pattern. Deliberately empty:
+# SSH_AUTH_SOCK used to be here, but the agent behind that socket signs with
+# every loaded key, which is the same as handing over ~/.ssh. A user who wants
+# sandboxed commands to use their SSH agent lists it in SUPERQODE_SHELL_ENV_ALLOW.
+_ALWAYS_KEEP: set = set()
+
+
+# GIT_CONFIG_KEY_<n> names a git setting; it is not a credential, and git
+# refuses to run when GIT_CONFIG_COUNT is present without it.
+_NOT_SECRET_RE = re.compile(r"^GIT_CONFIG_KEY_\d+$")
 
 
 def is_secret_name(name: str) -> bool:
     """True when ``name`` looks like a credential-bearing key."""
-    return bool(name) and bool(_SECRET_NAME_RE.search(name))
+    return bool(name) and bool(_SECRET_NAME_RE.search(name)) and not _NOT_SECRET_RE.match(name)
 
 
 def env_policy() -> str:
@@ -59,7 +65,7 @@ def env_policy() -> str:
     return os.environ.get(POLICY_ENV, "").strip().lower() or DEFAULT_POLICY
 
 
-def _allowlist() -> set:
+def allowlist() -> set:
     raw = os.environ.get(ALLOW_ENV, "")
     return {part.strip() for part in raw.split(",") if part.strip()}
 
@@ -84,16 +90,15 @@ def build_shell_env(base: Optional[Dict[str, str]] = None) -> Optional[Dict[str,
     if policy in ("inherit", "off", "none", ""):
         env = None if base is None else dict(base)
     else:
+        # Anything that is not an explicit opt-out filters, so a misspelt
+        # policy value cannot hand over the whole environment.
         source = dict(base) if base is not None else dict(os.environ)
-        if policy != "filter-secrets":
-            env = source
-        else:
-            allow = _allowlist() | _ALWAYS_KEEP
-            env = {
-                name: value
-                for name, value in source.items()
-                if name in allow or not _SECRET_NAME_RE.search(name)
-            }
+        allow = allowlist() | _ALWAYS_KEEP
+        env = {
+            name: value
+            for name, value in source.items()
+            if name in allow or not is_secret_name(name)
+        }
     from superqode.factory.protection import worker_environment
 
     return worker_environment(env)

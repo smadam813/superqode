@@ -177,3 +177,69 @@ def test_profiles_protect_git_config_and_hooks(monkeypatch, tmp_path):
     # read-only mode cannot write the repository at all, so no extra rules.
     monkeypatch.setattr(ls, "_backend_for_platform", lambda: "seatbelt")
     assert "hooks" not in build_sandboxed_command("ls", repo, mode=MODE_READ_ONLY).argv[2]
+
+
+def _seatbelt(monkeypatch, tmp_path, **kwargs):
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "seatbelt")
+    return ls.build_sandboxed_argv(["true"], tmp_path, **kwargs).argv[2]
+
+
+def test_seatbelt_blocks_the_ssh_agent_socket_unless_the_user_shares_it(monkeypatch, tmp_path):
+    socket = tmp_path / "agent.sock"
+    socket.touch()
+    monkeypatch.setenv("SSH_AUTH_SOCK", str(socket))
+    rule = f'(deny network-outbound (literal "{socket.resolve()}"))'
+    assert rule in _seatbelt(monkeypatch, tmp_path)
+    monkeypatch.setenv("SUPERQODE_SHELL_ENV_ALLOW", "SSH_AUTH_SOCK")
+    assert rule not in _seatbelt(monkeypatch, tmp_path)
+
+
+def test_seatbelt_blocks_keychain_and_launch_services(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    profile = _seatbelt(monkeypatch, tmp_path)
+    assert '(global-name "com.apple.SecurityServer")' in profile
+    assert '(global-name "com.apple.coreservices.launchservicesd")' in profile
+    assert '(deny process-exec (literal "/bin/launchctl"))' in profile
+    # An agent that keeps its login in the keychain is given the directory
+    # back, and with it the service.
+    keychains = Path.home() / "Library/Keychains"
+    allowed = _seatbelt(monkeypatch, tmp_path, allow_read=(keychains,))
+    assert "com.apple.SecurityServer" not in allowed
+
+
+def test_seatbelt_keeps_user_configuration_read_only(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    profile = _seatbelt(monkeypatch, tmp_path)
+    for name in (".superqode.yaml", ".superqode/mcp.json", ".superqode/agents"):
+        assert f'(deny file-write* (subpath "{Path.home() / name}"))' in profile
+
+
+def test_seatbelt_paths_are_not_unicode_escaped(monkeypatch, tmp_path):
+    from superqode.sandbox import policy
+
+    secret = tmp_path / "secr\u00e9t"
+    config = tmp_path / "user.yaml"
+    config.write_text(f"sandbox:\n  deny_read: ['{secret}']\n", encoding="utf-8")
+    monkeypatch.setattr(policy, "_user_config_path", lambda: config)
+    profile = _seatbelt(monkeypatch, tmp_path)
+    assert "secr\u00e9t" in profile and "\\u00e9" not in profile
+
+
+def test_bwrap_shares_temp_and_skips_symlinked_deny_paths(monkeypatch, tmp_path):
+    from superqode.sandbox import policy
+
+    real = tmp_path / "real-aws"
+    real.mkdir()
+    link = tmp_path / "aws"
+    link.symlink_to(real)
+    config = tmp_path / "user.yaml"
+    config.write_text(f"sandbox:\n  deny_read: ['{link}']\n")
+    monkeypatch.setattr(policy, "_user_config_path", lambda: config)
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "bwrap")
+    argv = ls.build_sandboxed_argv(["true"], tmp_path).argv
+    pairs = list(zip(argv, argv[1:]))
+    assert ("--tmpfs", "/tmp") not in pairs
+    assert ("--tmpfs", str(link)) not in pairs
+    assert ("--tmpfs", str(real.resolve())) in pairs

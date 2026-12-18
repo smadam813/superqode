@@ -247,8 +247,8 @@ async def test_bash_stops_child_commands_before_returning(tmp_path, monkeypatch,
     started = asyncio.Event()
     processes = []
 
-    async def spawn_ready(command, cwd):
-        process = await spawn(command, cwd)
+    async def spawn_ready(command, cwd, *rest):
+        process = await spawn(command, cwd, *rest)
         processes.append(process)
         deadline = asyncio.get_running_loop().time() + 5
         while not ready.exists():

@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .policy import (
+    protected_write_paths,
+    workspace_git_guard,
     MODE_DANGER,
     MODE_OFF,
     MODE_READ_ONLY,
@@ -67,9 +69,32 @@ def _backend_for_platform() -> str:
     system = platform.system()
     if system == "Darwin" and shutil.which("sandbox-exec"):
         return "seatbelt"
-    if system == "Linux" and shutil.which("bwrap"):
+    if system == "Linux" and shutil.which("bwrap") and _bwrap_works():
         return "bwrap"
     return "none"
+
+
+_bwrap_ok: bool | None = None
+
+
+def _bwrap_works() -> bool:
+    """Whether bwrap can actually build a sandbox here, checked once.
+
+    Being on PATH is not enough: a container or a distribution that restricts
+    unprivileged user namespaces has the binary but every spawn fails. Then
+    the honest answer is "no backend", with the usual advice.
+    """
+    global _bwrap_ok
+    if _bwrap_ok is None:
+        import subprocess
+
+        probe = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+        probe += ["--unshare-pid", "--new-session", "--cap-drop", "ALL", "/bin/true"]
+        try:
+            _bwrap_ok = subprocess.run(probe, capture_output=True, timeout=10).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _bwrap_ok = False
+    return _bwrap_ok
 
 
 def sandbox_available() -> bool:
@@ -92,6 +117,39 @@ def _hidden_paths() -> list[Path]:
     return list(dict.fromkeys(paths))
 
 
+def _sb(path) -> str:
+    """Quote *path* as an SBPL string. SBPL does not decode unicode escapes."""
+    import json
+
+    return json.dumps(str(path), ensure_ascii=False)
+
+
+def _sb_regex(path) -> str:
+    """Escape *path* for use inside an SBPL ``#"..."`` regex literal."""
+    return re.escape(str(path)).replace('"', '\\"')
+
+
+# Keychain items are served by these daemons, not read from the files under
+# ~/Library/Keychains, so denying the files alone leaves `security` working.
+_KEYCHAIN_SERVICES = (
+    "com.apple.SecurityServer",
+    "com.apple.securityd",
+    "com.apple.securityd.xpc",
+    "com.apple.secd",
+)
+# Launch Services starts other applications outside this sandbox (`open`).
+_LAUNCH_SERVICES = (
+    "com.apple.coreservices.launchservicesd",
+    "com.apple.lsd.mapdb",
+    "com.apple.lsd.open",
+    "com.apple.coreservices.quarantine-resolver",
+)
+
+
+def _mach_deny(names) -> str:
+    return "(deny mach-lookup " + " ".join(f"(global-name {_sb(name)})" for name in names) + ")"
+
+
 def _seatbelt_profile(
     cwd: Path,
     *,
@@ -100,14 +158,12 @@ def _seatbelt_profile(
     hidden: list[Path] = (),
     boundary=None,
     git=None,
+    write_denied: list[Path] = (),
+    git_guard: list[Path] = (),
+    agent_socket: Path | None = None,
 ) -> str:
     """Build a Seatbelt (SBPL) profile: read all, write only to allowed roots."""
-    import json
-
-    write_rules = []
-    for path in writable:
-        write_rules.append(f"  (subpath {json.dumps(str(path), ensure_ascii=False)})")
-    write_block = "\n".join(write_rules)
+    write_block = "\n".join(f"  (subpath {_sb(path)})" for path in writable)
     lines = [
         "(version 1)",
         "(allow default)",
@@ -119,33 +175,62 @@ def _seatbelt_profile(
         '  (literal "/dev/stderr")',
         '  (literal "/dev/dtracehelper")',
         '  (literal "/dev/tty")',
+        '  (literal "/dev/ptmx")',
         '  (regex #"^/dev/ttys[0-9]+$")',
         '  (subpath "/dev/fd")',
         ")",
+        # No starting other applications or launchd jobs outside the sandbox.
+        _mach_deny(_LAUNCH_SERVICES),
+        '(deny process-exec (literal "/bin/launchctl"))',
     ]
     if not allow_network:
         lines.append("(deny network*)")
     for path in hidden:
-        lines.append(f"(deny file-read* file-write* (subpath {json.dumps(str(path))}))")
+        lines.append(f"(deny file-read* file-write* (subpath {_sb(path)}))")
+    if any(Path(path).name == "Keychains" for path in hidden):
+        lines.append(_mach_deny(_KEYCHAIN_SERVICES))
+    if agent_socket is not None:
+        lines.append(f"(deny network-outbound (literal {_sb(agent_socket)}))")
+    for path in write_denied:
+        lines.append(f"(deny file-write* (subpath {_sb(path)}))")
     if git is not None:
         # Repository config and hooks make git run commands. SuperQode runs git
         # on the host after sandboxed work, so that work must not change them.
         for path in git.protected:
-            lines.append(f"(deny file-write* (subpath {json.dumps(str(path))}))")
+            lines.append(f"(deny file-write* (subpath {_sb(path)}))")
         for root in git.dirs:
-            modules = re.escape(str(root / "modules"))
             lines.append(
-                f'(deny file-write* (regex #"^{modules}/.*/(config|config\\.worktree|hooks)(/.*)?$"))'
+                f'(deny file-write* (regex #"^{_sb_regex(root / "modules")}'
+                '/.*/(config|config\\.worktree|hooks)(/.*)?$"))'
             )
+            # The directory itself must stay put: moving it aside, editing the
+            # copy and moving it back would step around the rules above.
+            for anchor in (root, root / "modules"):
+                lines.append(f"(deny file-write-unlink (literal {_sb(anchor)}))")
+    for path in git_guard:
+        lines.append(f"(deny file-write* (subpath {_sb(path)}))")
     if boundary:
         worker, controller, _ = boundary
-        lines.append(f"(deny file-write* (subpath {json.dumps(str(worker / '.git'))}))")
+        lines.append(f"(deny file-write* (subpath {_sb(worker / '.git')}))")
         exceptions = [worker, *_worker_runtime_roots(controller)]
-        filters = " ".join(f"(require-not (subpath {json.dumps(str(p))}))" for p in exceptions)
+        filters = " ".join(f"(require-not (subpath {_sb(p)}))" for p in exceptions)
         lines.append(
-            f"(deny file-read* file-write* (require-all (subpath {json.dumps(str(controller))}) {filters}))"
+            f"(deny file-read* file-write* (require-all (subpath {_sb(controller)}) {filters}))"
         )
     return "\n".join(lines)
+
+
+def _agent_socket() -> Path | None:
+    """The user's SSH agent socket, unless they chose to share it."""
+    from superqode.tools.env_policy import allowlist, env_policy
+
+    raw = os.environ.get("SSH_AUTH_SOCK")
+    if not raw or env_policy() in ("inherit", "off", "none", "") or "SSH_AUTH_SOCK" in allowlist():
+        return None
+    try:
+        return Path(raw).resolve()
+    except OSError:
+        return Path(raw)
 
 
 def _worker_runtime_roots(controller):
@@ -252,6 +337,14 @@ def build_sandboxed_argv(
     hidden = _denied_paths(policy, root, allow_read)
     writable = _writable_roots(root, mode, policy, extra_writable)
     git = git_metadata(root) if mode == MODE_WORKSPACE_WRITE else None
+    if git is not None:
+        git.check_untampered()
+    # Sandboxed work may not create the workspace's .git: host-side git would
+    # then run whatever config it wrote there.
+    guard = workspace_git_guard(root) if git is not None else None
+    git_guard = [guard] if guard is not None else []
+    write_denied = list(protected_write_paths())
+    agent_socket = _agent_socket()
 
     if backend == "seatbelt":
         profile = _seatbelt_profile(
@@ -261,12 +354,21 @@ def build_sandboxed_argv(
             hidden=hidden,
             boundary=boundary,
             git=git,
+            write_denied=write_denied,
+            git_guard=git_guard,
+            agent_socket=agent_socket,
         )
         argv = ["sandbox-exec", "-p", profile, *shell_argv]
         return SandboxPlan(argv=argv, applied=True, backend="seatbelt")
 
     # Linux bubblewrap: read-only bind the whole FS, rebind writable roots rw.
-    argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    # The host's temp directories are shared, not replaced by a private tmpfs:
+    # tools hand files to sandboxed commands through them (a patch to apply, a
+    # generated linter config), exactly as on macOS.
+    argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    for temp in ("/tmp", "/var/tmp"):
+        if Path(temp).is_dir():
+            argv += ["--bind", temp, temp]
     # Own PID namespace (no signalling or inspecting host processes), no
     # capabilities, and a new session so the child cannot push input into the
     # caller's terminal.
@@ -281,27 +383,55 @@ def build_sandboxed_argv(
     if mode == MODE_WORKSPACE_WRITE:
         resolved = str(root.resolve())
         argv += ["--bind", resolved, resolved]
-        # Caches and user-granted roots. /tmp is already a private tmpfs.
-        for root in writable:
-            text = str(root)
-            if text == resolved or text.startswith(("/tmp", "/private/", "/var/tmp")):
+        # Caches and user-granted roots. The temp roots are bound above.
+        for extra in writable:
+            text = str(extra)
+            if text in (resolved, "/tmp", "/var/tmp") or text.startswith("/private/"):
                 continue
             # Existing directories and single files (an agent's state file).
             # A path that does not exist yet cannot be bound; its parent stays
             # read-only, so first-run state must be created outside the sandbox.
-            if root.exists() and root.resolve() == root:
+            if extra.exists() and extra.resolve() == extra:
                 argv += ["--bind", text, text]
     if git is not None:
+        for gitdir in git.dirs:
+            # Bound onto itself so it is a mount point: it cannot be renamed
+            # aside and replaced by an edited copy.
+            if gitdir.is_dir():
+                argv += ["--bind", str(gitdir), str(gitdir)]
         # Read-only over the writable binds above. Git replaces config by
         # renaming a lock file onto it, which a bind mount refuses.
-        for path in git.protected:
+        protected = list(git.protected)
+        for gitdir in git.dirs:
+            modules = gitdir / "modules"
+            if modules.is_dir():
+                for head in sorted(modules.rglob("HEAD")):
+                    protected += [head.parent / n for n in ("config", "config.worktree", "hooks")]
+        for path in dict.fromkeys(protected):
+            if path.is_symlink():
+                continue
             if path.exists():
                 argv += ["--ro-bind", str(path), str(path)]
+            elif path.name == "hooks" and path.parent.is_dir():
+                # A missing hooks directory could otherwise be created and
+                # filled. This leaves an empty one behind, which git ignores.
+                argv += ["--tmpfs", str(path), "--remount-ro", str(path)]
+    for path in write_denied:
+        if path.exists() and path.resolve() == path:
+            argv += ["--ro-bind", str(path), str(path)]
+    if agent_socket is not None and agent_socket.exists():
+        argv += ["--ro-bind", "/dev/null", str(agent_socket)]
     if boundary:
         metadata = boundary[0] / ".git"
         argv += ["--ro-bind", str(metadata), str(metadata)]
     for path in hidden:
         # Mask protected evaluators: an empty directory or an empty file.
+        # bwrap cannot mount over a symlink; its resolved target is listed too.
+        try:
+            if path.resolve() != path:
+                continue
+        except OSError:
+            continue
         if path.is_dir():
             argv += ["--tmpfs", str(path)]
         elif path.exists():
