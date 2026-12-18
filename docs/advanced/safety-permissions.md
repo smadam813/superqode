@@ -515,7 +515,7 @@ Limits of this mode:
 - Docker and Apple Container on macOS are the combinations that have been run. Linux and Podman are untested.
 - **Apple Container can reach services on your Mac.** Its network's gateway address is your Mac, so a service that listens on all interfaces, such as a development server, is reachable from the container without the proxy. Services bound to `127.0.0.1` are not reachable. Docker does not have this exposure.
 - Removing an Apple Container sandbox takes about three seconds at exit.
-- Background shell sessions are refused in container mode.
+- The shell tool refuses `run_in_background` in container mode. A session opened with the `shell_session` tool runs on the host under the OS sandbox, not in the container.
 - `:sandbox container` and `SUPERQODE_SANDBOX=container` are not recognised. Use the command-line flag.
 - Tools installed on your machine are not in the container. Choose an image that has what your project needs.
 
@@ -547,7 +547,7 @@ whether commands are confined and recently blocked hosts, and
 - **Git metadata on Linux, and nested repositories on every platform.** See [Git](#git).
 - **Installers and commands you trigger.** `superqode agents install`, runtime setup steps and anything you type yourself, including `!` commands in the TUI, run with your full user access.
 - **Remote harnesses and remote MCP servers.** They run under the remote server's controls.
-- **`sandbox-exec` is deprecated by Apple.** It is still the mechanism SuperQode uses on macOS. A container mode is planned and is not in this release.
+- **`sandbox-exec` is deprecated by Apple.** It is still the mechanism SuperQode uses on macOS. [Container mode](#container-mode-experimental) is an experimental alternative for the shell tool only.
 - **`danger-full-access` removes every limit on this page.**
 
 ### Common failures and fixes
