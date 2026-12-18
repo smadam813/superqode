@@ -15,6 +15,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -481,6 +482,28 @@ def test_host_service_sockets_are_hidden(tmp_path, monkeypatch):
         short.unlink()
         for server in servers:
             server.close()
+
+
+def test_a_broad_allow_read_entry_does_not_unhide_service_sockets(tmp_path, monkeypatch):
+    runtime = tmp_path / "top" / "runtime"
+    runtime.mkdir(parents=True)
+    server = socket.socket(socket.AF_UNIX)
+    short = Path(tempfile.mkdtemp(prefix="sq", dir="/tmp")).resolve()
+    try:
+        (short / "rt").symlink_to(runtime)
+        server.bind(str(short / "rt" / "bus"))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+        bus = (runtime / "bus").resolve()
+        assert bus in ls._host_service_sockets()
+        # An ancestor that is not itself a listed service directory lifts nothing.
+        assert bus in ls._host_service_sockets(allow_read=(tmp_path / "top",))
+        assert bus in ls._host_service_sockets(allow_read=(tmp_path,))
+        # The listed directory, named exactly, lifts what is inside it.
+        assert bus not in ls._host_service_sockets(allow_read=(runtime,))
+        assert bus not in ls._host_service_sockets(allow_read=(bus,))
+    finally:
+        server.close()
+        shutil.rmtree(short, ignore_errors=True)
 
 
 def test_host_service_masks_never_cover_the_project_or_a_writable_root(tmp_path, monkeypatch):

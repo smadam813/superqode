@@ -434,10 +434,19 @@ def _unix_address(value: str | None) -> str:
 def _present(paths, allow_read, wanted) -> list[Path]:
     """Resolved *paths* of the *wanted* kind, minus those exempted by name."""
     exempt = {Path(path) for path in allow_read}
+    listed = {Path(raw) for raw in paths}
+    for raw in list(listed):
+        try:
+            listed.add(raw.resolve())
+        except OSError:
+            pass
 
     def lifted(path: Path) -> bool:
-        # Named itself, or inside a directory that was named.
-        return path in exempt or any(parent in exempt for parent in path.parents)
+        # Named itself, or inside a listed directory that was named itself. A
+        # broad entry such as the home directory lifts nothing: it would
+        # bring back every service socket beneath it.
+        named = exempt & listed
+        return path in exempt or any(parent in named for parent in path.parents)
 
     found = []
     for raw in paths:
