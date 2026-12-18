@@ -276,7 +276,7 @@ def deployment(root, *, target_platform, target_project, python, reference, user
     manifest["digest"] = digest(canonical(manifest))
     destination = path(root, "deployments/" + identity)
     manifest_path = target_project + "/" + PREFIX + "/deployments/" + identity + "/manifest.json"
-    argv = [python, "-m", "superqode.factory.worker_entry", manifest_path, "--live"]
+    argv = [python, "-P", "-m", "superqode.factory.worker_entry", manifest_path, "--live"]
     with ownership(root):
         destination.mkdir(parents=True, mode=0o700)
         write(destination / "manifest.json", canonical(manifest))

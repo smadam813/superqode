@@ -208,6 +208,11 @@ class ACPClient(ACPv2ClientMixin):
     # the agent's environment, and the id its allowances were resolved under.
     sandbox_dropped_env: List[str] = field(default_factory=list)
     sandbox_agent_id: str = ""
+    # An agent id SuperQode itself vouches for, when the launch command cannot
+    # identify the agent (a wrapper such as ``npx <package>``). Set it only
+    # from bundled or user-level agent definitions; never from a project file,
+    # request metadata or a registry entry.
+    sandbox_trusted_agent_id: str = field(default="", kw_only=True)
     # Per-connection overrides for agents whose settings are environment-only
     # (Prime Agent's ``RLM_MAX_DEPTH``). Never applied to SuperQode's own env.
     extra_env: Optional[Dict[str, str]] = None
@@ -257,6 +262,7 @@ class ACPClient(ACPv2ClientMixin):
 
     # Internal state
     _process: Optional[asyncio.subprocess.Process] = field(default=None, repr=False)
+    _self_launched: bool = field(default=False, repr=False)
     _request_id: int = field(default=0, repr=False)
     _pending_requests: Dict[int, asyncio.Future] = field(default_factory=dict, repr=False)
     _inbound_tasks: set[asyncio.Task] = field(default_factory=set, repr=False)
@@ -370,6 +376,8 @@ class ACPClient(ACPv2ClientMixin):
             if self.launch_argv is None and cmd == COMMAND:
                 self.launch_argv = launcher_argv()
                 self.own_process_group = True
+                # SuperQode chose this argv itself, from its own package.
+                self._self_launched = True
 
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
@@ -388,19 +396,11 @@ class ACPClient(ACPv2ClientMixin):
             # It keeps its own login, state directory and key variables; other
             # agents' logins and unrelated secrets stay out of reach.
             from superqode.sandbox import spawn as sandbox_spawn
-            from superqode.sandbox.agent_profiles import allowance_for
+            from superqode.sandbox.agent_profiles import confined_agent_env
 
-            allowance = allowance_for(
-                agent_identity=self.agent_identity,
-                vendor=self.subscription_vendor,
-                command=self.command,
-                argv=self.launch_argv,
-            )
+            allowance = self._sandbox_allowance()
             self.sandbox_agent_id = allowance.agent_id
-            own_keys = {name: env[name] for name in allowance.env if name in env}
-            filtered = sandbox_spawn.spawn_env(env, extra=own_keys) or dict(env)
-            self.sandbox_dropped_env = sorted(set(env) - set(filtered))
-            env = filtered
+            env, self.sandbox_dropped_env = confined_agent_env(allowance, env)
 
             # Applied last so a caller can override the defaults above.
             for name, value in (self.extra_env or {}).items():
@@ -487,28 +487,54 @@ class ACPClient(ACPv2ClientMixin):
                 await self.on_thinking(f"[startup error] {self.last_startup_error}")
             return False
 
-    def _sandbox_startup_hint(self) -> str:
-        """Say what the sandbox withheld, so a failed sign-in is explainable."""
-        if not self.sandbox_dropped_env:
-            return ""
-        from superqode.sandbox.agent_profiles import resolve_profile
+    def _sandbox_allowance(self) -> Any:
+        """What this launch may reach beyond the workspace.
 
-        known = resolve_profile(
+        The agent is identified by where its program is installed, by this
+        connection's own label (``agent_identity``, ``subscription_vendor``:
+        set only from bundled or user-level agent definitions), or by
+        ``sandbox_trusted_agent_id``. Never by a name the project can choose.
+        """
+        from superqode.sandbox.agent_profiles import allowance_for
+
+        trusted = self.sandbox_trusted_agent_id
+        if not trusted and self._self_launched:
+            trusted = "pydantic-coder"
+        return allowance_for(
             agent_identity=self.agent_identity,
             vendor=self.subscription_vendor,
             command=self.command,
             argv=self.launch_argv,
+            cwd=self.project_root,
+            trusted_agent_id=trusted,
         )
-        agent = self.sandbox_agent_id or "this agent"
-        profile = "" if known else " has no bundled sandbox profile and"
+
+    def _sandbox_startup_hint(self) -> str:
+        """Say what the sandbox withheld, so a failed sign-in is explainable."""
+        if not self.sandbox_dropped_env:
+            return ""
+        allowance = self._sandbox_allowance()
+        agent = self.sandbox_agent_id or allowance.agent_id or "this agent"
+        profile = "" if allowance.known else " has no bundled sandbox profile and"
         names = ", ".join(self.sandbox_dropped_env[:12])
         if len(self.sandbox_dropped_env) > 12:
             names += f" and {len(self.sandbox_dropped_env) - 12} more"
+        how = (
+            f"If it needs one, add it under sandbox.acp.{agent}.env in ~/.superqode.yaml "
+            "(allow_read and allow_write work the same way for its login file and state "
+            "directory)."
+        )
+        if not allowance.trusted:
+            how = (
+                "It was started through a wrapper or from inside the workspace, so its name "
+                "does not identify it and no sign-in allowance applies. Install it on PATH "
+                f"outside the project, or set sandbox.acp.{agent}.command in ~/.superqode.yaml "
+                f"to this exact launch command and list what it needs under "
+                f"sandbox.acp.{agent}.env / allow_read / allow_write."
+            )
         return (
             f" [sandbox: '{agent}'{profile} was started without these environment "
-            f"variables: {names}. If it needs one, add it under "
-            f"sandbox.acp.{agent}.env in ~/.superqode.yaml (allow_read and allow_write "
-            "work the same way for its login file and state directory).]"
+            f"variables: {names}. {how}]"
         )
 
     async def stop(self) -> None:

@@ -1,0 +1,819 @@
+{
+  "_about": "Inventory of direct process spawns under src/superqode outside sandbox/. Checked by tests/test_sandbox_spawn_inventory.py. Classes: USER (explicit user action, fixed or user-typed command), INTERNAL (fixed command), ISOLATED (already inside a stricter sandbox or container), AGENT (vendor agent CLI/SDK runner: a known open exception, unconfined until per-agent profiles or container mode). MODEL, PROJECT and REMOTE sites may appear only under 'open'.",
+  "converted": [
+    "tools/",
+    "mcp/client.py",
+    "acp/client.py",
+    "rlm/kernel.py",
+    "rlm/commands.py",
+    "rlm/policy.py",
+    "codegem/tools.py",
+    "pipy/tools/",
+    "app/mixins/slash_commands.py",
+    "desktop_service/acp_worker.py",
+    "gauge/runners/runtime.py",
+    "gauge/runners/executors.py",
+    "harness/workflow.py",
+    "factory/readiness.py",
+    "factory/monitor_learn.py",
+    "commands/work.py",
+    "harness/repository_grader.py",
+    "local/eval_runner.py",
+    "desktop_service/worker.py",
+    "lsp/client.py",
+    "harness/sandbox.py",
+    "providers/openresponses/tools/",
+    "memory/providers.py",
+    "runtime/antigravity_sdk.py",
+    "execution/runner.py",
+    "execution/linter.py",
+    "agents/client.py",
+    "benchmarks.py"
+  ],
+  "allowed": {
+    "acp_discovery.py": {
+      "class": "AGENT",
+      "count": 2,
+      "reason": "Version probes and an ACP handshake of the vendor agent commands hard-coded in this module's KNOWN_AGENTS table; no registry, project or model value reaches the argv."
+    },
+    "agent_stream.py": {
+      "class": "AGENT",
+      "count": 2,
+      "reason": "Legacy AgentStreamClient/SimpleStreamClient runners that start a vendor agent command given by their constructor; nothing in src/superqode instantiates them today."
+    },
+    "agents/free_models.py": {
+      "class": "AGENT",
+      "count": 1,
+      "reason": "Runs the free_models.discovery.command of an agent TOML (bundled agents/data or the user's ~/.superqode/agents), a vendor CLI model listing; the CDN registry cannot set this field."
+    },
+    "agents/messaging.py": {
+      "class": "AGENT",
+      "count": 1,
+      "reason": "Sends one prompt to the installed OpenCode CLI as `opencode run <message>`; the vendor agent runs unconfined (known exception)."
+    },
+    "app/mixins/actions_misc.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "Opens the macOS dictation box with a fixed osascript script when the user presses the dictation key."
+    },
+    "app/mixins/agent_run.py": {
+      "class": "AGENT",
+      "count": 5,
+      "reason": "The TUI's vendor agent runners (unified, fast-agent, Claude ACP, OpenHands ACP) plus _run_shell, which runs only a `!`/`>` command line the user typed."
+    },
+    "app/mixins/codex.py": {
+      "class": "AGENT",
+      "count": 1,
+      "reason": "_run_codex_acp starts the Codex ACP adapter for the session the user selected; the vendor agent runs unconfined (known exception)."
+    },
+    "app/mixins/commands_impl.py": {
+      "class": "USER",
+      "count": 10,
+      "reason": "Slash-command handlers: installers whose exact command is shown before the user confirms, `superqode` self-invocations, and vendor CLI subcommands (agy, gemini, copilot, prime) the user typed."
+    },
+    "app/mixins/connect.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "Hands the terminal to a vendor CLI's own login command (fixed login_args from SubscriptionLoginSpec) after the user's consent prompt."
+    },
+    "app/mixins/dialogs.py": {
+      "class": "USER",
+      "count": 9,
+      "reason": "Status dialogs run fixed `git status`/`git branch` and `gemini --version`; the diff view opens a file in $EDITOR or the OS opener on the user's click; clipboard helpers get text on stdin."
+    },
+    "app/mixins/helper_clipboard.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Pipes text to a fixed clipboard program (pbcopy, xclip, xsel, clip) on stdin; the text never reaches an argv."
+    },
+    "app/mixins/helper_diff_review.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "Fixed `git diff --no-ext-diff` and `git ls-files --others` argv for the :diff review; no variable part."
+    },
+    "app/mixins/helper_mcp_attach.py": {
+      "class": "USER",
+      "count": 2,
+      "reason": "Reads an image from the clipboard with fixed pngpaste/osascript commands when the user pastes an attachment."
+    },
+    "app/mixins/helper_vim.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "Opens the user's own $EDITOR on a temporary draft file for the vim edit task."
+    },
+    "app/mixins/slash_commands.py": {
+      "class": "USER",
+      "count": 9,
+      "reason": "The ACP terminal/create path goes through the sandbox; what stays direct is :open (OS opener on SuperQode's own output file), :edit ($EDITOR) and clipboard copies.",
+      "leftovers": [
+        {
+          "function": "_handle_open",
+          "call": "subprocess.Popen",
+          "why": "fixed `open` on ~/.superqode/last_*.txt (macOS)"
+        },
+        {
+          "function": "_handle_open",
+          "call": "subprocess.Popen",
+          "why": "fixed `xdg-open` on the same file (Linux)"
+        },
+        {
+          "function": "_handle_open",
+          "call": "subprocess.Popen",
+          "why": "fixed `notepad` on the same file (Windows)"
+        },
+        {
+          "function": "_handle_edit",
+          "call": "subprocess.run",
+          "why": "fixed `which <editor>` probe over a literal editor list"
+        },
+        {
+          "function": "_handle_edit",
+          "call": "subprocess.run",
+          "why": "the user's $EDITOR on a temporary message file"
+        },
+        {
+          "function": "_copy_to_clipboard",
+          "call": "subprocess.run",
+          "why": "fixed pbcopy, text on stdin"
+        },
+        {
+          "function": "_copy_to_clipboard",
+          "call": "subprocess.run",
+          "why": "fixed xclip, text on stdin"
+        },
+        {
+          "function": "_copy_to_clipboard",
+          "call": "subprocess.run",
+          "why": "fixed xsel, text on stdin"
+        },
+        {
+          "function": "_copy_to_clipboard",
+          "call": "subprocess.run",
+          "why": "fixed clip, text on stdin"
+        }
+      ]
+    },
+    "app/mux.py": {
+      "class": "INTERNAL",
+      "count": 5,
+      "reason": "Git worktree plumbing for mux panes: fixed argv, the branch name is built from a slugified pane name and the path stays under .superqode/worktrees."
+    },
+    "app/remote_tui.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Renders the pairing QR code with `qrencode -t UTF8`; the payload is SuperQode's own pairing URL."
+    },
+    "app/task_changes.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "Read-only git plumbing (diff --name-only, ls-files, cat-file, check-ignore) to snapshot a task baseline; names follow `--` and object ids come from git itself."
+    },
+    "app/widgets.py": {
+      "class": "INTERNAL",
+      "count": 3,
+      "reason": "Copy button of a message widget: fixed pbcopy/xclip/clip with the text on stdin."
+    },
+    "codegem/api/install.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "Validates and initialises the Gemini API CLI binary that CodeGem downloaded and pinned itself; the argv is fixed."
+    },
+    "codegem/api/runner.py": {
+      "class": "ISOLATED",
+      "count": 1,
+      "reason": "Runs the pinned Gemini API CLI for `codegem api`, CodeGem's managed shell helper: the model reaches it only from its sandboxed shell tool, and prepare() validates every flag first."
+    },
+    "codegem/retrieval.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `git ls-files -co --exclude-standard -z` to list files for the retrieval index."
+    },
+    "commands/acp.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "install_system_dependency runs a literal uv/node installer command from a table in this function, printed before it runs, as part of `superqode agents install`."
+    },
+    "commands/codex.py": {
+      "class": "AGENT",
+      "count": 2,
+      "reason": "`superqode codex ...` execs the installed Codex CLI with the arguments the user typed."
+    },
+    "commands/local.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "`superqode local install` runs the fixed install steps of the chosen local runtime after click.confirm."
+    },
+    "commands/optimize.py": {
+      "class": "AGENT",
+      "count": 4,
+      "reason": "`superqode optimize run/launch` starts SuperQode's own gateway and then the vendor harness the user named on the command line, with the user's flags."
+    },
+    "commands/providers.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "`superqode providers mlx serve` runs mlx_lm.server in the foreground with the model, host and port the user typed."
+    },
+    "commands/update.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "`superqode update` runs the uv/pip upgrade argv it printed, after the user confirms."
+    },
+    "desktop_service/app_setup.py": {
+      "class": "USER",
+      "count": 4,
+      "reason": "Desktop app setup the user starts: pip/uv install of an allow-listed SuperQode extra, the fixed astral.sh uv installer script, and import probes with sys.executable."
+    },
+    "desktop_service/configuration.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "Runs the agent install plan the user reviewed in the desktop app: the argv is digest-pinned, and a registry-supplied plan is limited to `npm install -g`/`uv tool install` plus one regex-checked package name."
+    },
+    "desktop_service/connection_controls.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "cli_output runs fixed read-only vendor CLI queries (models, usage, sessions) to fill the desktop connection panel, with a bounded output and a process-group kill."
+    },
+    "desktop_service/daemon.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Engine self-spawn: starts `python -m superqode.desktop_service.daemon --serve` detached."
+    },
+    "desktop_service/local_harnesses.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "`<harness> --version` probe of an installed local harness binary found on PATH."
+    },
+    "desktop_service/ownership.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Engine self-spawn of a fixed inline watchdog script that signals SuperQode's own process group when the parent dies."
+    },
+    "desktop_service/remote_network.py": {
+      "class": "USER",
+      "count": 4,
+      "reason": "Tailscale control for remote access the user switched on: fixed `tailscale status/serve/up` argv and `open -a Tailscale`."
+    },
+    "desktop_service/remote_workspaces.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `git init -q` in a folder the paired device created under an approved root; the folder name is regex-checked."
+    },
+    "desktop_service/review.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Review-pane git plumbing with hooks-free read commands; the base ref is rejected when it starts with `-` and passed after --end-of-options, paths use :(literal)."
+    },
+    "desktop_service/runtime_installer.py": {
+      "class": "USER",
+      "count": 4,
+      "reason": "Creates a managed venv and installs a runtime package from this module's fixed spec table when the user installs a runtime in the app."
+    },
+    "desktop_service/service.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "The service's fixed git helper for the commit panel, and the engine self-spawn of `python -m superqode.desktop_service.worker`."
+    },
+    "desktop_service/ship.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "Ship panel actions the user clicks: git status/push/switch and `gh pr create`, with the title and body as argv values and branch names checked by _branch_name."
+    },
+    "desktop_service/thread_branches.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Thread-branch git plumbing with core.hooksPath=/dev/null and core.fsmonitor=false; branch names pass check-ref-format first."
+    },
+    "desktop_service/tools.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "run_tool starts SuperQode's own CLI (cli_main) with the argv built from a workflow form the user filled in the desktop app."
+    },
+    "desktop_service/worktree_isolation.py": {
+      "class": "INTERNAL",
+      "count": 5,
+      "reason": "Worktree plumbing for desktop threads: fixed argv, slugified branch names, removal limited to paths under .superqode/worktrees."
+    },
+    "factory/compiler.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed read-only git queries (rev-parse, status --porcelain, ls-files --stage) to fingerprint the Factory source tree."
+    },
+    "factory/delivery.py": {
+      "class": "INTERNAL",
+      "count": 6,
+      "reason": "Delivery plumbing: update-ref, commit-tree, push and `gh pr create` on refs and object ids the Factory resolved; title and body are argv values, never a command."
+    },
+    "factory/demo.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Builds the bundled Factory demo repository with fixed git commands under core.hooksPath=/dev/null."
+    },
+    "factory/issue_tracking.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "`gh api --hostname github.com --method <M> <path>` with the body on stdin; the repository slug is regex-checked."
+    },
+    "factory/milestones.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `gh pr view <number> --repo github.com/<owner>/<repo> --json ...` to refresh a pull request state."
+    },
+    "factory/probe_supervisor.py": {
+      "class": "ISOLATED",
+      "count": 1,
+      "reason": "Runs inside the verification sandbox: it is started by factory/probes.py under build_verification_argv and only then starts the probe argv."
+    },
+    "factory/probes.py": {
+      "class": "ISOLATED",
+      "count": 5,
+      "reason": "Probes run under build_verification_argv (network off, scratch HOME) and fail closed when no sandbox applies; the three git calls are fixed ls-tree/diff plumbing on object ids."
+    },
+    "factory/protection.py": {
+      "class": "INTERNAL",
+      "count": 4,
+      "reason": "Builds the protected worker repository with fixed git plumbing (pack-objects, unpack-objects, read-tree) under core.hooksPath=/dev/null."
+    },
+    "factory/readiness.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "The readiness command itself goes through the sandbox; _git is fixed plumbing (status, rev-parse, worktree add/remove) around it.",
+      "leftovers": [
+        {
+          "function": "_git",
+          "call": "subprocess.run",
+          "why": "fixed `git -C <root>` plumbing; arguments are literals, HEAD ids and SuperQode's own worktree path"
+        }
+      ]
+    },
+    "factory/recovery.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `git ls-files` and `git rev-parse HEAD` to fingerprint a workspace during recovery."
+    },
+    "factory/trials.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Trial fixture plumbing with --literal-pathspecs, disabled hooks and no gpg signing; revisions come from the trial record."
+    },
+    "factory/verification.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "Fixed `git ls-tree -rlz` and `git archive --format=tar` of a candidate tree id to stage the verification copy."
+    },
+    "factory/versioning.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Source-version plumbing (show, ls-tree, read-tree, update-index, update-ref) on revisions and blobs from the review record; paths use :(literal)."
+    },
+    "file_explorer.py": {
+      "class": "USER",
+      "count": 2,
+      "reason": "Fixed `git status --porcelain` for the tree, and the user's editor (first of code, cursor, subl, vim, nano on PATH) on a file they picked."
+    },
+    "gauge/runners/emitter.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `git ls-files --cached --others --exclude-standard -z` to snapshot the gauge candidate."
+    },
+    "gauge/runners/executors.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "_run_shell goes through the sandbox; check_tests_preserved keeps two fixed git diffs.",
+      "leftovers": [
+        {
+          "function": "check_tests_preserved",
+          "call": "subprocess.run",
+          "why": "fixed `git diff --name-status HEAD`"
+        },
+        {
+          "function": "check_tests_preserved",
+          "call": "subprocess.run",
+          "why": "fixed `git diff HEAD -- <paths>`; the paths are git's own output and follow `--`"
+        }
+      ]
+    },
+    "gauge/runners/seal.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "Reads `git config user.name` and `user.email` to name the human actor of a seal."
+    },
+    "harness/backends/strands.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Engine self-spawn of strands_worker.py with the managed Strands interpreter; the worker has no built-in tools and bridges every tool call back to this process."
+    },
+    "harness/context_handles.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "`git -C <root> diff [-- <target>]` for a diff context handle; the target is a pathspec after `--`."
+    },
+    "harness/eval_workspace.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "Fixed `git ls-files` on the source and init/add/commit of the evaluation fixture with hooks disabled."
+    },
+    "harness/optimize.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "`superqode harness optimize` runs the external `metaharness run <project>` tool with the options the user passed."
+    },
+    "harness/refinement/workspace.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "Fixed `git check-ignore -z --stdin` and `git ls-files` to copy a refinement workspace; names go on stdin."
+    },
+    "harness/silicon.py": {
+      "class": "ISOLATED",
+      "count": 1,
+      "reason": "run_checks starts each step under build_sandboxed_argv (workspace-write, network off) and raises when the plan was not applied."
+    },
+    "harness/strands_setup.py": {
+      "class": "USER",
+      "count": 3,
+      "reason": "`uv venv` and `uv pip install` of the pinned Strands packages, then a --check run of the worker, when the user sets up the Strands runtime."
+    },
+    "herdr.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Reports pane state to the Herdr binary named by HERDR_BIN_PATH, which Herdr itself exports to its panes; the model sees neither variable."
+    },
+    "local/airplane.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `nvidia-smi --query-gpu=temperature.gpu` probe."
+    },
+    "local/apple.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "Starts SuperQode's bundled Apple Foundation Models helper with fixed `--status` / `--stdio` arguments."
+    },
+    "local/engines.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "`<engine> --version` probes for local inference engines found on PATH."
+    },
+    "local/execution.py": {
+      "class": "INTERNAL",
+      "count": 3,
+      "reason": "Fixed sysctl and vm_stat memory probes by absolute path."
+    },
+    "local/guardrails.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `pmset -g batt` power probe."
+    },
+    "local/hardware.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "Fixed `sysctl -n <name>` (names are literals in this module) and `nvidia-smi --query-gpu` probes."
+    },
+    "local/install.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "Import probes run with the managed runtime's interpreter and a literal `-c` snippet."
+    },
+    "local/runtime_setup.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "Runs the fixed install steps of a local runtime plan after the user chose to install it."
+    },
+    "local/servers.py": {
+      "class": "USER",
+      "count": 13,
+      "reason": "Starts, stops and probes the local model servers the user manages (mlx_lm, LM Studio, ds4): the engine command line with the user's model, plus fixed pgrep/ps probes and the fixed ds4 clone and make."
+    },
+    "local/swift_mlx.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Starts SuperQode's bundled Swift MLX helper binary with a fixed `--stdio` argument."
+    },
+    "local/workbench.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "Local model workbench actions the user starts (download, load, unload), streamed from argv built by the server manager."
+    },
+    "mcp/client.py": {
+      "class": "ISOLATED",
+      "count": 2,
+      "reason": "The stdio transport receives the command and args that _stdio_parameters already wrapped with sandbox.spawn.wrap_command.",
+      "leftovers": [
+        {
+          "function": "_establish_connection",
+          "call": "StdioServerParameters",
+          "why": "built from _stdio_parameters(), which calls wrap_command"
+        },
+        {
+          "function": "_establish_connection",
+          "call": "stdio_client",
+          "why": "starts the already wrapped parameters"
+        }
+      ]
+    },
+    "notifications.py": {
+      "class": "INTERNAL",
+      "count": 4,
+      "reason": "Desktop notifications through `which notify-send`, osascript, notify-send and powershell; no module in src/superqode calls notify() today."
+    },
+    "ofs/native.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "Engine self-spawn of `python -P -m superqode.ofs.worker`, plus a git helper with hooks, fsmonitor and gpg signing disabled."
+    },
+    "ofs/supergauge/hooks/supergauge/merge_guard.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Vendored merge-guard hook: runs the SuperGauge checker named by the SUPERGAUGE_CHECK variable of the hook's own configuration."
+    },
+    "pipy/tools/shell.py": {
+      "class": "ISOLATED",
+      "count": 1,
+      "reason": "The default branch uses sandboxed_exec; this branch runs when the host (a Factory worker scope) already wrapped the argv in its own sandbox through prepare_command.",
+      "leftovers": [
+        {
+          "function": "execute",
+          "call": "asyncio.create_subprocess_exec",
+          "why": "argv was wrapped by host.prepare_command; a second profile cannot be applied"
+        }
+      ]
+    },
+    "providers/grok_cli_auth.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "Fixed `grok --version` and `grok models` queries of the installed Grok CLI."
+    },
+    "providers/huggingface/downloader.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "`ollama create <name> -f <Modelfile>` to register a GGUF the user downloaded, under the name they chose."
+    },
+    "providers/local/mlx.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `mlx_lm.server --help` availability probe."
+    },
+    "providers/local/mlx_engine.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Engine self-spawn of the bundled MLX worker script with the managed interpreter in isolated mode."
+    },
+    "providers/opencode_models.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `opencode models` style queries of the installed OpenCode CLI to list its models."
+    },
+    "providers/prime_agent.py": {
+      "class": "INTERNAL",
+      "count": 4,
+      "reason": "Fixed version, package and model listing queries of the installed Prime CLI."
+    },
+    "providers/subscription_login.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "Runs a vendor CLI's login command (binary and login_args fixed per SubscriptionLoginSpec) when the user signs in."
+    },
+    "pydantic_coder/launcher.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Engine self-exec: replaces the launcher with the bundled Pydantic Coder worker script in its managed interpreter."
+    },
+    "pydantic_coder/setup.py": {
+      "class": "USER",
+      "count": 3,
+      "reason": "`uv venv` and `uv pip install` of the pinned Pydantic Coder packages, then a --check run, when the user sets the runtime up."
+    },
+    "pydantic_coder/worker.py": {
+      "class": "ISOLATED",
+      "count": 1,
+      "reason": "The bundled ACP agent starts the MCP stdio servers its ACP client sent; SuperQode starts this agent through acp/client.py, so the servers are children of the sandboxed agent process."
+    },
+    "quorum/adapters.py": {
+      "class": "AGENT",
+      "count": 1,
+      "reason": "invoke_native_cli runs a vendor CLI (claude, codex, gemini, ...) as a quorum reviewer; the agent runs unconfined (known exception)."
+    },
+    "quorum/engine.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "`git diff <base>` and `git diff --cached` to capture the diff under review; the base is the --base option of `superqode quorum`."
+    },
+    "rlm/commands.py": {
+      "class": "ISOLATED",
+      "count": 3,
+      "reason": "Jobs on the host go through sandboxed_popen; the direct Popen is the staged copy of this file running inside the kernel container.",
+      "leftovers": [
+        {
+          "function": "fingerprint",
+          "call": "subprocess.run",
+          "why": "fixed `ps -p <pid> -o lstart=` to fingerprint a process"
+        },
+        {
+          "function": "start",
+          "call": "subprocess.Popen",
+          "why": "container-staged branch (not _ON_HOST): the container is the boundary"
+        },
+        {
+          "function": "_kill",
+          "call": "subprocess.run",
+          "why": "fixed Windows `taskkill /PID <pid> /T /F`"
+        }
+      ]
+    },
+    "rlm/context.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `git ls-files --cached --others --exclude-standard` to walk the RLM context root."
+    },
+    "rlm/delegation.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `git rev-parse HEAD` to pin the delegation source revision."
+    },
+    "rlm/identity.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `docker inspect` / `docker ps --filter label=...` recovery probes of SuperQode's own kernel container."
+    },
+    "rlm/kernel_docker.py": {
+      "class": "ISOLATED",
+      "count": 2,
+      "reason": "Starts the RLM kernel with `docker run` and drives `docker` subcommands; model code runs inside that container."
+    },
+    "rlm/kernel_server.py": {
+      "class": "ISOLATED",
+      "count": 1,
+      "reason": "The kernel server's shell helper: the kernel process is itself started inside the Docker container or under the OS sandbox by rlm/kernel.py."
+    },
+    "rlm/root_runtime.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Engine self-spawn of `python -m superqode.rlm.root_worker <manifest>` as a detached durable worker."
+    },
+    "rlm/sandbox.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `docker info --format {{.ServerVersion}}` availability probe."
+    },
+    "rlm/worker_process.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Engine self-spawn of `python -m superqode.rlm.worker <request>` as a durable child."
+    },
+    "runtime/antigravity_cli.py": {
+      "class": "AGENT",
+      "count": 4,
+      "reason": "Antigravity (agy) CLI runner: version probe, persistent process, one-shot and slash-command runs of the vendor agent (known exception)."
+    },
+    "runtime/antigravity_status.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `agy --version` probe."
+    },
+    "runtime/codex_capabilities.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "Fixed `codex app-server generate-json-schema` and `codex --version` capability probes."
+    },
+    "runtime/codex_cli.py": {
+      "class": "AGENT",
+      "count": 1,
+      "reason": "`codex doctor --json` in the working directory, part of the Codex CLI runner (known exception)."
+    },
+    "runtime/codex_sdk.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `codex --version` probe for the SDK runtime."
+    },
+    "runtime/codex_transport.py": {
+      "class": "AGENT",
+      "count": 1,
+      "reason": "Starts the Codex app-server process the Codex runtime talks to (known exception)."
+    },
+    "runtime/devin_cli.py": {
+      "class": "AGENT",
+      "count": 2,
+      "reason": "Devin CLI runner: `devin list` and the streaming run of the vendor agent (known exception)."
+    },
+    "runtime/devin_status.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `devin version` and `devin auth status` probes."
+    },
+    "runtime/muse.py": {
+      "class": "AGENT",
+      "count": 1,
+      "reason": "Starts `muse serve`, the vendor agent server of the Muse runtime (known exception)."
+    },
+    "runtime/vendor_cli.py": {
+      "class": "AGENT",
+      "count": 1,
+      "reason": "run_harness_events starts the vendor CLI harness (Claude, Gemini, Grok, ...) for a turn (known exception)."
+    },
+    "safety/sandbox.py": {
+      "class": "INTERNAL",
+      "count": 3,
+      "reason": "Fixed `git rev-parse --git-dir`, `git status --porcelain` and `uname -r` environment checks."
+    },
+    "sidebar.py": {
+      "class": "INTERNAL",
+      "count": 7,
+      "reason": "Sidebar git status and per-file diff: fixed argv with --literal-pathspecs, --no-ext-diff and --no-textconv; the file path follows `--`."
+    },
+    "supertrace/wrap.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "`superqode trace wrap -- <command>` runs the MCP server command the user typed, to record its traffic."
+    },
+    "systemone/tune.py": {
+      "class": "USER",
+      "count": 1,
+      "reason": "Installs the pinned GEPA requirement into SuperQode's own interpreter when the user runs the tuning setup."
+    },
+    "tools/shell_tools.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "The shell tool goes through the sandbox; what is left is the Windows process-tree kill.",
+      "leftovers": [
+        {
+          "function": "_stop_process",
+          "call": "asyncio.create_subprocess_exec",
+          "why": "fixed Windows `taskkill /PID <pid> /T /F` of the tool's own child"
+        }
+      ]
+    },
+    "undo_manager.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "The undo manager's `git --no-optional-locks <args>` helper; every caller passes literal plumbing arguments."
+    },
+    "utils/error_handling.py": {
+      "class": "INTERNAL",
+      "count": 3,
+      "reason": "Fixed `node --version`, `npm --version` and `which opencode` dependency checks."
+    },
+    "widgets/a2a_connect.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Copies an A2A connection string with a fixed clipboard program, text on stdin."
+    },
+    "widgets/pty_shell.py": {
+      "class": "USER",
+      "count": 2,
+      "reason": "The embedded terminal widget: forks and execs the user's own $SHELL on a pty for the user to type into."
+    },
+    "widgets/unified_output.py": {
+      "class": "INTERNAL",
+      "count": 3,
+      "reason": "Copy action of the output widget: fixed pbcopy/xclip/clip with the text on stdin."
+    },
+    "workorders/evidence.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `git -C <root>` read plumbing to collect WorkOrder evidence."
+    },
+    "workorders/integration.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "WorkOrder integration plumbing (diff --binary between tree ids, read-tree, apply --cached, write-tree) with --no-optional-locks."
+    },
+    "workorders/recovery.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "Fixed `git ls-files` and `git rev-parse HEAD` to fingerprint a WorkOrder workspace."
+    },
+    "workspace/change_summary.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `git status --porcelain=v1` and `git diff --numstat`/`-- <paths>` for the change summary; paths are git's own output."
+    },
+    "workspace/coordinator.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `git rev-parse HEAD` to record the workspace head."
+    },
+    "workspace/git_snapshot.py": {
+      "class": "INTERNAL",
+      "count": 4,
+      "reason": "Snapshot plumbing: hash-object --stdin, cat-file blob and diff --no-index between object ids SuperQode wrote."
+    },
+    "workspace/worktree.py": {
+      "class": "INTERNAL",
+      "count": 2,
+      "reason": "Async `git <args>` helpers for SuperQode-managed worktrees (rev-parse, worktree add --detach, reset, clean)."
+    },
+    "workspace_evidence.py": {
+      "class": "INTERNAL",
+      "count": 1,
+      "reason": "Fixed `git -C <root>` read plumbing with a shared deadline to collect workspace evidence."
+    }
+  },
+  "open": {
+    "commands/acp.py": [
+      {
+        "function": "install_agent_async",
+        "call": "subprocess.Popen",
+        "class": "REMOTE",
+        "reason": "ACCEPTED: user-triggered only. The user runs `superqode agents install <name>` and names the agent; nothing a model or a project file does reaches this call. It runs a package-manager install (`npm install -g <package>` / `uv tool install <package>`) whose package name comes from the CDN registry and is shell-quoted (shlex.quote) before it is placed in the command. An installer cannot run inside the workspace sandbox: it has to write to global tool directories (the npm prefix, the uv tool directory, ~/.local/bin), which are outside every sandbox-writable root by design."
+      }
+    ]
+  }
+}

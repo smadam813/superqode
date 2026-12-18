@@ -1183,7 +1183,7 @@ class DesktopService:
                     )
                 )
                 process = subprocess.Popen(
-                    [sys.executable, "-u", "-m", "superqode.desktop_service.worker"],
+                    [sys.executable, "-P", "-u", "-m", "superqode.desktop_service.worker"],
                     cwd=root,
                     env={
                         **inherited,

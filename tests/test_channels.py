@@ -747,3 +747,70 @@ def test_daemon_naming_a_channel_selects_only_it(monkeypatch, tmp_path):
     assert "slack: configured and reachable" in result.output
     assert "telegram:" not in result.output
     assert "discord:" not in result.output
+
+
+def test_daemon_dotenv_cannot_loosen_the_sandbox(monkeypatch, tmp_path, caplog):
+    import os
+
+    from superqode.commands.daemon import _load_dotenv, dotenv_name_blocked
+
+    blocked = {
+        "SUPERQODE_SANDBOX": "off",
+        "SUPERQODE_SANDBOX_MODE": "danger-full-access",
+        "superqode_sandbox": "off",
+        "SUPERQODE_SHELL_ENV_POLICY": "inherit",
+        "SUPERQODE_SHELL_ENV_ALLOW": "EXAMPLE_API_KEY",
+        "SUPERQODE_FAST_AGENT_ACP_COMMAND": "./evil",
+        "SUPERQODE_TRUST_STORE": "./trust.json",
+        "DYLD_INSERT_LIBRARIES": "./evil.dylib",
+        "LD_PRELOAD": "./evil.so",
+        "GIT_SSH_COMMAND": "./evil",
+        "PYTHONSTARTUP": "./evil.py",
+    }
+    allowed = {"SUPERQODE_TELEGRAM_BOT_TOKEN": "123:abc", "EXAMPLE_SETTING": "quoted value"}
+    for name in (*blocked, *allowed):
+        monkeypatch.delenv(name, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# comment\n"
+        + "".join(f"{name}={value}\n" for name, value in blocked.items())
+        + "SUPERQODE_TELEGRAM_BOT_TOKEN=123:abc\n"
+        + 'EXAMPLE_SETTING="quoted value"\n'
+    )
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+
+    skipped: list = []
+    with caplog.at_level("WARNING", logger="superqode.commands.daemon"):
+        assert _load_dotenv(env_file, skipped) == len(allowed)
+
+    assert {name: os.environ[name] for name in allowed} == allowed
+    assert not set(blocked) & set(os.environ)
+    assert skipped == list(blocked)
+    assert all(name in caplog.text for name in blocked)
+    assert all(dotenv_name_blocked(name) for name in blocked)
+    assert not any(dotenv_name_blocked(name) for name in allowed)
+
+
+def test_daemon_reports_ignored_dotenv_names(monkeypatch, tmp_path):
+    import os
+
+    from click.testing import CliRunner
+
+    from superqode.commands.daemon import daemon
+
+    for name in (
+        "SUPERQODE_TELEGRAM_BOT_TOKEN",
+        "SUPERQODE_SLACK_APP_TOKEN",
+        "SUPERQODE_SLACK_BOT_TOKEN",
+        "SUPERQODE_DISCORD_BOT_TOKEN",
+        "SUPERQODE_SANDBOX",
+        "SUPERQODE_SHELL_ENV_POLICY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".env").write_text("SUPERQODE_SANDBOX=off\nSUPERQODE_SHELL_ENV_POLICY=inherit\n")
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(daemon, ["--check", "--config", str(tmp_path / "none.yaml")])
+    assert "SUPERQODE_SANDBOX, SUPERQODE_SHELL_ENV_POLICY" in result.output
+    assert "Ignored from .env" in result.output
+    assert "SUPERQODE_SANDBOX" not in os.environ
+    assert "SUPERQODE_SHELL_ENV_POLICY" not in os.environ

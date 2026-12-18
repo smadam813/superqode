@@ -798,10 +798,14 @@ def test_acp_uses_agent_auth_instead_of_app_managed_api_keys(
     monkeypatch.setenv("OPENAI_API_KEY", "existing-agent-fixture-key")
     # A sandboxed agent only keeps the key variables the user granted it. The
     # worker is a separate process, so it reads the grant from its own home.
+    # An interpreter running a script identifies nothing by its name, so the
+    # grant is bound to this exact launch command.
     home = tmp_path / "home"
     home.mkdir()
     (home / ".superqode.yaml").write_text(
-        "sandbox:\n  acp:\n    desktop_acp_agent.py:\n      env: [OPENAI_API_KEY]\n"
+        "sandbox:\n  acp:\n    desktop-fixture:\n"
+        f"      command: {json.dumps(route['command'])}\n"
+        "      env: [OPENAI_API_KEY]\n"
     )
     monkeypatch.setenv("HOME", str(home))
     service.dispatch(

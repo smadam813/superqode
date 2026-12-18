@@ -64,5 +64,9 @@ def is_bundled_agent(agent) -> bool:
 
 
 def launcher_argv() -> list[str]:
-    """Use this engine's packaged launcher, including inside the native app."""
-    return [sys.executable, "-m", "superqode.pydantic_coder.launcher"]
+    """Use this engine's packaged launcher, including inside the native app.
+
+    ``-P`` keeps the working directory off the import path: the launch starts
+    in the project, and a project must not be able to supply the module.
+    """
+    return [sys.executable, "-P", "-m", "superqode.pydantic_coder.launcher"]

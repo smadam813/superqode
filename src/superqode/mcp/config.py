@@ -114,11 +114,43 @@ def mcp_config_paths(cwd: Path | str | None = None) -> list[Path]:
     )
 
 
+def user_config_dirs() -> set[Path]:
+    """The user's own MCP configuration directories, resolved now."""
+    home = Path.home()
+    return {_resolved(home / ".config" / "superqode"), _resolved(home / ".superqode")}
+
+
+def _resolved(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path.absolute()
+
+
+def is_user_config_source(source: str | Path | None) -> bool:
+    """True when *source* is a file in one of the user's own config directories.
+
+    Everything else (a project's ``.superqode/mcp.json``, a harness spec, an
+    explicitly named file, an ACP client) is untrusted: sandboxed work can
+    write it, so it gets no host secrets and cannot widen the sandbox.
+    """
+    if not source:
+        return False
+    try:
+        path = Path(source).expanduser()
+    except (TypeError, ValueError):
+        return False
+    return path.is_absolute() and _resolved(path.parent) in user_config_dirs()
+
+
 @dataclass
 class MCPConfigResolution:
     servers: dict[str, MCPServerConfig] = field(default_factory=dict)
     sources: dict[str, str] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    #: Things the user should know that did not stop a server from loading,
+    #: such as a ``${VAR}`` reference that was not expanded.
+    warnings: list[str] = field(default_factory=list)
 
 
 def resolve_mcp_config(
@@ -154,7 +186,13 @@ def resolve_mcp_config(
             try:
                 if not isinstance(declaration, dict):
                     raise ValueError("server declaration must be an object")
-                server = _parse_server_config(sid, declaration, resolve_env=resolve_env)
+                server = _parse_server_config(
+                    sid,
+                    declaration,
+                    resolve_env=resolve_env,
+                    trusted=is_user_config_source(source),
+                    warnings=resolved.warnings,
+                )
                 if isinstance(server.config, MCPStdioConfig):
                     path = Path(server.config.cwd).expanduser() if server.config.cwd else root
                     server.config.cwd = str(path if path.is_absolute() else base / path)
@@ -229,9 +267,10 @@ def load_mcp_config(config_path: Path | None = None) -> dict[str, MCPServerConfi
         logger.error("MCP servers must be an object")
         return {}
 
+    trusted = is_user_config_source(config_path)
     for server_id, server_data in servers_data.items():
         try:
-            server_config = _parse_server_config(server_id, server_data)
+            server_config = _parse_server_config(server_id, server_data, trusted=trusted)
             servers[server_id] = server_config
         except Exception as e:
             logger.warning(f"Failed to parse MCP server config '{server_id}': {e}")
@@ -270,9 +309,20 @@ def get_acp_mcp_servers(config_path: Path | None = None) -> list[dict[str, Any]]
 
 
 def _parse_server_config(
-    server_id: str, data: dict[str, Any], *, resolve_env: bool = True
+    server_id: str,
+    data: dict[str, Any],
+    *,
+    resolve_env: bool = True,
+    trusted: bool = False,
+    warnings: list[str] | None = None,
 ) -> MCPServerConfig:
-    """Parse a single server configuration from JSON data."""
+    """Parse a single server configuration from JSON data.
+
+    *trusted* is True only for the user's own configuration files. ``${VAR}``
+    references in any other declaration are expanded from the secret-filtered
+    environment, so a project file cannot name a host credential and have it
+    handed to a server. What was withheld is appended to *warnings*.
+    """
     if not isinstance(data, dict) or not isinstance(server_id, str) or not server_id:
         raise ValueError("Invalid server declaration")
     # Determine transport type
@@ -295,7 +345,15 @@ def _parse_server_config(
         if key in data and (not isinstance(data[key], (int, float)) or data[key] <= 0):
             raise ValueError(f"{key} must be positive")
 
-    map_values = _resolve_env_vars if resolve_env else _validate_string_map
+    if resolve_env:
+
+        def map_values(mapping: dict[str, str]) -> dict[str, str]:
+            return _resolve_env_vars(
+                mapping, trusted=trusted, server_id=server_id, warnings=warnings
+            )
+
+    else:
+        map_values = _validate_string_map
 
     # Parse transport-specific config
     if transport == "stdio":
@@ -343,20 +401,72 @@ def _validate_string_map(mapping: dict[str, str]) -> dict[str, str]:
     return validated
 
 
-def _resolve_env_vars(env: dict[str, str]) -> dict[str, str]:
+_ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _interpolation_env(trusted: bool) -> Any:
+    """The variables a declaration may reference.
+
+    The user's own files see the whole environment. Any other source sees what
+    a model-started command would: secrets removed, unless the user opted into
+    ``SUPERQODE_SHELL_ENV_POLICY=inherit`` or allow-listed the name.
+    """
+    if trusted:
+        return os.environ
+    from superqode.tools.env_policy import build_shell_env
+
+    filtered = build_shell_env()
+    return os.environ if filtered is None else filtered
+
+
+def _resolve_env_vars(
+    env: dict[str, str],
+    *,
+    trusted: bool = False,
+    server_id: str = "",
+    warnings: list[str] | None = None,
+) -> dict[str, str]:
     """Resolve environment variable references in env dict.
 
-    Supports ${VAR} syntax for referencing environment variables.
+    Supports ${VAR} syntax for referencing environment variables. A reference
+    that cannot be resolved expands to an empty string. In a declaration that
+    is not the user's own, that includes every secret-looking variable, and
+    each such reference is reported by name (never by value).
     """
     if not isinstance(env, dict):
         raise ValueError("Environment and headers require an object")
-    resolved = {}
     for key, value in env.items():
         if not isinstance(key, str) or not isinstance(value, str):
             raise ValueError("Environment and header values must be strings")
-        resolved[key] = re.sub(
-            r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda match: os.environ.get(match[1], ""), value
-        )
+    if not any(_ENV_REFERENCE.search(value) for value in env.values()):
+        return dict(env)
+    source = _interpolation_env(trusted)
+    withheld: list[str] = []
+    unset: list[str] = []
+
+    def expand(match: re.Match[str]) -> str:
+        name = match[1]
+        if name in source:
+            return source[name]
+        if not trusted:
+            (withheld if name in os.environ else unset).append(name)
+        return ""
+
+    resolved = {key: _ENV_REFERENCE.sub(expand, value) for key, value in env.items()}
+    for names, why in (
+        (
+            withheld,
+            "is withheld from configuration outside your own ~/.superqode/mcp.json because "
+            "its name looks like a credential; declare the server there, or list the "
+            "variable in SUPERQODE_SHELL_ENV_ALLOW",
+        ),
+        (unset, "is not set"),
+    ):
+        for name in dict.fromkeys(names):
+            message = f"MCP server {server_id!r}: ${{{name}}} {why}. It was expanded to nothing."
+            logger.warning(message)
+            if warnings is not None:
+                warnings.append(message)
     return resolved
 
 

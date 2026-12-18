@@ -79,6 +79,7 @@ def text_block(text: str) -> TextContentBlock:
 
 
 from superqode.herdr import child_env
+from superqode.sandbox.policy import SandboxUnavailable
 
 
 class SuperQodeACPClient(Client):
@@ -174,6 +175,12 @@ class ACPAgentManager:
         self.connection: ClientSideConnection | None = None
         self._response_queue: asyncio.Queue = asyncio.Queue()
         self._primary = None
+        # Why the last connect_to_agent() returned False, for the caller to show.
+        self.last_startup_error = ""
+        # Names (never values) the sandbox kept out of the agent's environment,
+        # and the id its allowances were resolved under.
+        self.sandbox_dropped_env: list[str] = []
+        self.sandbox_agent_id = ""
 
     async def connect_to_agent(
         self,
@@ -193,6 +200,7 @@ class ACPAgentManager:
         Returns:
             True if connection successful, False otherwise
         """
+        self.last_startup_error = ""
         try:
             from superqode.acp.protocol import protocol_policy as resolve_policy
 
@@ -246,14 +254,31 @@ class ACPAgentManager:
                     program = program
                     args = args
 
-            # Create subprocess
-            proc = await asyncio.create_subprocess_exec(
-                program,
-                *args,
+            # The legacy protocol path starts the agent under the same OS
+            # sandbox, per-agent allowances and filtered environment as
+            # acp/client.py. SandboxUnavailable is reported, never bypassed.
+            from superqode.sandbox.agent_profiles import allowance_for, confined_agent_env
+            from superqode.sandbox.spawn import sandboxed_exec
+
+            workspace = Path(cwd or os.getcwd())
+            argv = [program, *args]
+            allowance = allowance_for(argv=argv, cwd=workspace)
+            env, dropped = confined_agent_env(allowance, dict(os.environ))
+            env.update({str(k): str(v) for k, v in (extra_env or {}).items()})
+            self.sandbox_agent_id = allowance.agent_id
+            self.sandbox_dropped_env = dropped
+            proc = await sandboxed_exec(
+                argv,
+                workspace,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                cwd=cwd or os.getcwd(),
-                env=child_env({**os.environ, **(extra_env or {})}),
+                # Already filtered above, with this agent's own keys kept.
+                env=child_env(env),
+                filter_env=False,
+                allow_read=allowance.allow_read,
+                extra_writable=allowance.extra_writable,
+                # An agent cannot work without reaching its model provider.
+                allow_network=True,
             )
 
             if proc.stdin is None or proc.stdout is None:
@@ -274,7 +299,13 @@ class ACPAgentManager:
 
             return True
 
+        except SandboxUnavailable as e:
+            # Fail closed: the agent is never launched unconfined as a fallback.
+            self.last_startup_error = f"Agent not started, the sandbox is unavailable. {e}"
+            logging.error(self.last_startup_error)
+            return False
         except Exception as e:
+            self.last_startup_error = str(e) or type(e).__name__
             logging.error(f"Failed to connect to agent: {e}")
             return False
 

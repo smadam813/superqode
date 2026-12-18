@@ -25,6 +25,7 @@ from superqode.mcp.config import (
     MCPStdioConfig,
     MCPHttpConfig,
     MCPSSEConfig,
+    is_user_config_source,
     load_mcp_config,
     resolve_mcp_config,
 )
@@ -153,6 +154,7 @@ class MCPClientManager:
         self._server_configs: dict[str, MCPServerConfig] = {}
         self.config_sources: dict[str, str] = {}
         self.config_errors: list[str] = []
+        self.config_warnings: list[str] = []
         # The project this manager serves: the sandbox workspace for stdio
         # servers. None means the process working directory at spawn time.
         self.project_dir: Path | None = None
@@ -194,6 +196,7 @@ class MCPClientManager:
         resolution = resolve_mcp_config({"mcp_config": str(config_path)} if config_path else {})
         self._server_configs = resolution.servers
         self.config_sources, self.config_errors = resolution.sources, resolution.errors
+        self.config_warnings = list(resolution.warnings)
         self.project_dir = Path.cwd()
         logger.info(f"Loaded {len(self._server_configs)} MCP server configurations")
 
@@ -205,6 +208,7 @@ class MCPClientManager:
                 await self.disconnect(sid)
         self._server_configs = resolution.servers
         self.config_sources, self.config_errors = resolution.sources, resolution.errors
+        self.config_warnings = list(resolution.warnings)
         self.project_dir = Path(cwd).expanduser() if cwd else Path.cwd()
         return resolution
 
@@ -223,13 +227,7 @@ class MCPClientManager:
         cwd = _resolved_dir(Path(config.cwd).expanduser())
         if cwd.is_relative_to(project):
             return cwd
-        source = self.config_sources.get(server_id, "")
-        home = Path.home()
-        user_dirs = {
-            _resolved_dir(home / ".config" / "superqode"),
-            _resolved_dir(home / ".superqode"),
-        }
-        if source and _resolved_dir(Path(source).expanduser().parent) in user_dirs:
+        if is_user_config_source(self.config_sources.get(server_id, "")):
             return cwd
         return project
 

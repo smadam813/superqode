@@ -386,7 +386,11 @@ def test_harness_mcp_server_configs_normalizes_inline_servers(monkeypatch):
     from superqode.harness import HarnessSpec
     from superqode.mcp.config import MCPHttpConfig, MCPStdioConfig
 
+    # A harness spec is a project file: it may reference a credential only
+    # when the user has allow-listed that variable for sandboxed work.
     monkeypatch.setenv("TOKEN", "fixture-token")
+    monkeypatch.delenv("SUPERQODE_SHELL_ENV_POLICY", raising=False)
+    monkeypatch.setenv("SUPERQODE_SHELL_ENV_ALLOW", "TOKEN")
     spec = HarnessSpec(
         name="mcp-harness",
         runtime=RuntimeSpec(
@@ -415,6 +419,10 @@ def test_harness_mcp_server_configs_normalizes_inline_servers(monkeypatch):
     assert isinstance(servers["local"].config, MCPStdioConfig)
     assert servers["local"].config.command == "uvx"
     assert servers["local"].config.args == ["mcp-server-example"]
+
+    monkeypatch.delenv("SUPERQODE_SHELL_ENV_ALLOW")
+    withheld = harness_mcp_server_configs(spec)
+    assert withheld["docs"].config.headers == {"Authorization": "Bearer "}
 
 
 def test_doctor_accepts_inline_mcp_servers_without_config_file():

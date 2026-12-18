@@ -252,11 +252,11 @@ class TestACPClientIntegration:
         monkeypatch.setenv("GROK_CODE_XAI_API_KEY", "xai-secret-2")
         captured = {}
 
-        async def fake_exec(cmd, **kwargs):
+        async def fake_exec(*cmd, **kwargs):
             captured["env"] = kwargs.get("env", {})
             raise RuntimeError("stop after env capture")
 
-        monkeypatch.setattr(asyncio, "create_subprocess_shell", fake_exec)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
         client = self._client("grok", tmp_path)
 
         asyncio.run(client.start())
@@ -268,33 +268,35 @@ class TestACPClientIntegration:
     def test_launch_defaults_cannot_reintroduce_metered_keys(self, tmp_path, monkeypatch):
         captured = {}
 
-        async def fake_exec(cmd, **kwargs):
+        async def fake_exec(*cmd, **kwargs):
             captured["env"] = kwargs.get("env", {})
             raise RuntimeError("stop after env capture")
 
-        monkeypatch.setattr(asyncio, "create_subprocess_shell", fake_exec)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
         client = self._client("gemini", tmp_path)
         client.extra_env = {"GEMINI_API_KEY": "manifest-key", "GOOGLE_GENAI_USE_VERTEXAI": "true"}
         asyncio.run(client.start())
         assert "GEMINI_API_KEY" not in captured["env"]
         assert "GOOGLE_GENAI_USE_VERTEXAI" not in captured["env"]
 
-    def test_plain_acp_client_keeps_the_environment_untouched(self, tmp_path, monkeypatch):
+    def test_plain_acp_client_strips_nothing_for_billing(self, tmp_path, monkeypatch):
         """Only Subscriptions changes billing; the ACP channel is unaffected."""
         monkeypatch.setenv("XAI_API_KEY", "xai-secret")
         captured = {}
 
-        async def fake_exec(cmd, **kwargs):
+        async def fake_exec(*cmd, **kwargs):
             captured["env"] = kwargs.get("env", {})
             raise RuntimeError("stop after env capture")
 
-        monkeypatch.setattr(asyncio, "create_subprocess_shell", fake_exec)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
         client = self._client(None, tmp_path)
 
         asyncio.run(client.start())
 
-        assert captured["env"].get("XAI_API_KEY") == "xai-secret"
+        # Nothing is stripped for billing. The sandbox's own secret filter
+        # still withholds the key from an agent it cannot identify.
         assert client.stripped_api_keys == []
+        assert "XAI_API_KEY" not in captured["env"]
 
 
 class TestConnectFlowInformsTheUser:
@@ -403,11 +405,11 @@ class TestFactoryKeyPath:
         monkeypatch.setenv("FACTORY_API_KEY", "factory-secret")
         captured = {}
 
-        async def fake_exec(cmd, **kwargs):
+        async def fake_exec(*cmd, **kwargs):
             captured["env"] = kwargs.get("env", {})
             raise RuntimeError("stop after env capture")
 
-        monkeypatch.setattr(asyncio, "create_subprocess_shell", fake_exec)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
         from superqode.acp.client import ACPClient
 
         client = ACPClient(
@@ -426,11 +428,11 @@ class TestFactoryKeyPath:
         monkeypatch.delenv("FACTORY_API_KEY", raising=False)
         captured = {}
 
-        async def fake_exec(cmd, **kwargs):
+        async def fake_exec(*cmd, **kwargs):
             captured["env"] = kwargs.get("env", {})
             raise RuntimeError("stop after env capture")
 
-        monkeypatch.setattr(asyncio, "create_subprocess_shell", fake_exec)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
         from superqode.acp.client import ACPClient
 
         client = ACPClient(
