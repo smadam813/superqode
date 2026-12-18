@@ -23,7 +23,8 @@ LOCK_PATH = Path.home() / ".superqode" / "daemon.lock"
 _DOTENV_BLOCKED_PREFIXES = (
     # The isolation mode and the shell environment (secret filtering) policy.
     "SUPERQODE_SANDBOX",
-    "SUPERQODE_SHELL_ENV_",
+    "SUPERQODE_SHELL_ENV_POLICY",
+    "SUPERQODE_SHELL_ENV_ALLOW",
     # Code the host process, or the git it runs outside the sandbox, would load.
     "LD_",
     "DYLD_",
