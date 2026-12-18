@@ -254,6 +254,70 @@ def test_worktree_pointer_files_are_write_protected(home, tmp_path):
             confine_write(gitdir / name, worktree)
 
 
+def test_commondir_pin_occupies_the_name_and_is_not_tampering(home, project):
+    from superqode.sandbox.policy import git_metadata
+
+    _repo(project)
+    module = project / ".git/modules/sub"
+    module.mkdir(parents=True)
+    (module / "HEAD").write_text("ref: refs/heads/main\n")
+    git = git_metadata(project)
+    created = git.pin_commondir()
+    assert {path.name for path in created} == {"commondir"} and len(created) == 2
+    assert (project / ".git/commondir").read_text() == ".\n"
+    assert (module / "commondir").read_text() == ".\n"
+    assert git.pin_commondir() == ()  # idempotent
+    git.check_untampered()
+    with pytest.raises(SandboxViolation):
+        confine_write(project / ".git/commondir", project)
+
+
+@pytest.mark.parametrize("content", ["../evil\n", "/somewhere/else\n", "./../x\n", ""])
+def test_any_other_commondir_is_still_refused(home, project, content):
+    from superqode.sandbox.policy import git_metadata
+
+    _repo(project)
+    (project / ".git/commondir").write_text(content)
+    git = git_metadata(project)
+    assert git.pin_commondir() == ()  # never replaces what is there
+    assert (project / ".git/commondir").read_text() == content
+    with pytest.raises(SandboxViolation, match="commondir"):
+        git.check_untampered()
+
+
+def test_commondir_pin_never_follows_a_planted_link(home, project, tmp_path):
+    from superqode.sandbox.policy import git_metadata
+
+    _repo(project)
+    target = tmp_path / "elsewhere"
+    (project / ".git/commondir").symlink_to(target)
+    git = git_metadata(project)
+    assert git.pin_commondir() == () and not target.exists()
+    with pytest.raises(SandboxViolation, match="commondir"):
+        git.check_untampered()
+
+
+def test_linked_worktree_pins_the_main_git_directory_only(home, tmp_path):
+    from superqode.sandbox.policy import git_metadata
+
+    main = _repo(tmp_path / "main")
+    gitdir = main / ".git/worktrees/wt"
+    gitdir.mkdir(parents=True)
+    (gitdir / "commondir").write_text("../..\n")
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    (worktree / ".git").write_text(f"gitdir: {gitdir}\n")
+    (gitdir / "gitdir").write_text(f"{worktree / '.git'}\n")
+    git = git_metadata(worktree)
+    assert len(git.dirs) == 2
+    assert [path.parent.name for path in git.pin_commondir()] == [".git"]
+    assert (gitdir / "commondir").read_text() == "../..\n"  # the real pointer is untouched
+    git.check_untampered()
+    (main / ".git/commondir").write_text("../evil\n")
+    with pytest.raises(SandboxViolation, match="commondir"):
+        git.check_untampered()
+
+
 def test_reads_are_denied_under_another_spelling_of_the_same_directory(home, project, tmp_path):
     secret = home / ".ssh"
     secret.mkdir()
