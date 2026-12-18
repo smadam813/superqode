@@ -786,6 +786,27 @@ class SuperQodeGroup(click.Group):
             raise
 
 
+def _apply_sandbox_flag(value: str) -> str:
+    """Apply an isolation mode given as ``--sandbox`` and return the backend profile.
+
+    ``--sandbox`` takes either an OS isolation mode or a backend capability
+    profile. A mode is the user's explicit choice for this process, so it is
+    recorded before any agent work starts. It is also exported so that child
+    ``superqode`` processes (served and harness runs) resolve the same mode.
+    """
+    from superqode.sandbox.policy import MODE_ENV, VALID_MODES, set_session_mode
+
+    if value not in VALID_MODES:
+        return value
+    import os as _os
+
+    set_session_mode(value)
+    _os.environ[MODE_ENV] = value
+    # ``read-only`` is also a backend profile (no write or shell tools); the
+    # other modes run on the local backend.
+    return value if value == "read-only" else "local"
+
+
 @click.group(
     cls=SuperQodeGroup,
     invoke_without_command=True,
@@ -893,9 +914,16 @@ class SuperQodeGroup(click.Group):
             "agentcore",
             "langsmith",
             "remote",
+            "workspace-write",
+            "danger-full-access",
+            "off",
         ]
     ),
-    help="Sandbox backend capability profile",
+    help=(
+        "OS isolation mode for this run (workspace-write, read-only, or "
+        "danger-full-access to run without isolation), or a sandbox backend "
+        "capability profile"
+    ),
 )
 @click.option(
     "--changes",
@@ -977,6 +1005,7 @@ def cli_main(
     debug=False,
     log_file=None,
 ):
+    sandbox_backend = _apply_sandbox_flag(sandbox_backend)
     if ctx.invoked_subcommand == "codex":
         return
     # Tool-output verbosity propagates through env so the TUI widget
@@ -1238,7 +1267,7 @@ def cli_main(
                 machine_events,
                 public_error,
             )
-            from superqode.headless import response_to_json, run_headless
+            from superqode.headless import response_to_json, run_headless, sandbox_run_record
 
             events = (
                 (machine_events.get() or EventWriter(sys.stdout))
@@ -1270,6 +1299,7 @@ def cli_main(
                             "profile": profile or effective_harness,
                             "provider": provider,
                             "model": model_name,
+                            "sandbox": sandbox_run_record(),
                         },
                     )
                 diagnostics = DiagnosticStream(sys.stderr)

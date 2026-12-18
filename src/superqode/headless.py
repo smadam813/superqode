@@ -30,6 +30,35 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def sandbox_run_record(cwd: Optional[Path] = None) -> Dict[str, Any]:
+    """The isolation a run in *cwd* gets, for run-configuration events and logs.
+
+    ``confined`` is true only when the OS sandbox is actually applied.
+    ``blocked`` means the policy requires confinement but this host has no
+    sandbox backend, so model-initiated commands are refused.
+    """
+    from .sandbox.local_sandbox import sandbox_status
+    from .sandbox.policy import resolve_policy
+
+    policy = resolve_policy(cwd)
+    backend = sandbox_status()["backend"]
+    return {
+        "mode": policy.mode,
+        "source": policy.source,
+        "backend": backend,
+        "confined": policy.confined and backend != "none",
+        "blocked": policy.confined and backend == "none",
+    }
+
+
+def _require_sandbox_backend(cwd: Optional[Path] = None) -> None:
+    """Fail before any model call when every tool command would be refused."""
+    if sandbox_run_record(cwd)["blocked"]:
+        from .sandbox.local_sandbox import UNAVAILABLE_HELP
+
+        raise HeadlessSetupError(UNAVAILABLE_HELP)
+
+
 @dataclass(frozen=True)
 class HarnessProfile:
     """A built-in harness profile."""
@@ -221,6 +250,20 @@ async def run_headless(
 
     profile = profiles.get(profile_name)
     requested_working_directory = working_directory or Path.cwd()
+    # Unattended runs keep the sandbox default. Without a backend every tool
+    # command would be refused, so say so now instead of at the first tool call.
+    if custom_harness is not None:
+        from .harness.spec import HarnessFlavor
+
+        # A pure-permissions harness has already been opted into running
+        # without the policy stack (checked above); it is not gated here.
+        uses_tools = custom_harness.spec.flavor != HarnessFlavor.NO_TOOL and not (
+            custom_harness.spec.metadata.get("pure_permissions")
+        )
+    else:
+        uses_tools = profile_name != "no-tool"
+    if uses_tools:
+        _require_sandbox_backend(requested_working_directory)
     storage_dir = str((requested_working_directory / ".superqode" / "sessions").resolve())
     active_working_directory = requested_working_directory
     worktree_info = None
@@ -464,6 +507,7 @@ async def run_headless(
                 {
                     "runtime": runtime_name,
                     "event_detail": "tools" if runtime_name == "builtin" else "final",
+                    "sandbox": sandbox_run_record(active_working_directory),
                 },
             )
         response = await runtime_obj.run(prompt)
@@ -674,6 +718,7 @@ def response_to_json(
         "cost_usd": getattr(response, "cost_usd", None),
         "cost_currency": getattr(response, "cost_currency", None),
         "usage_complete": getattr(response, "usage_complete", None) is True,
+        "sandbox": sandbox_run_record(),
     }
     if response.error:
         from .cli_output import public_error
