@@ -225,8 +225,8 @@ async def run_headless(
             ) from exc
 
         if custom_harness is not None and custom_harness.spec.metadata.get("pure_permissions"):
-            # A harness with no approvals, no sandbox and no network policy is
-            # safe interactively because a person is watching and can stop it.
+            # A harness with no approvals and no execution policy is acceptable
+            # interactively because a person is watching and can stop it.
             # Headless has nobody watching, so it has to be asked for twice.
             if os.environ.get("SUPERQODE_PURE_PERMISSIONS_HEADLESS", "").strip().lower() not in (
                 "1",
@@ -234,8 +234,8 @@ async def run_headless(
                 "yes",
             ):
                 raise HeadlessSetupError(
-                    f"Harness '{custom_harness.id}' runs tools with the permissions of this "
-                    "process: no approval prompts, no sandbox, no network policy. Running it "
+                    f"Harness '{custom_harness.id}' runs tools without approval prompts or "
+                    "an execution policy; only the OS sandbox limits them. Running it "
                     "unattended needs an explicit opt in. Set "
                     "SUPERQODE_PURE_PERMISSIONS_HEADLESS=1 to allow it, ideally inside a "
                     "container, or use --harness core for the policy stack."

@@ -292,7 +292,7 @@ def codegem_template(*, name: str = "codegem") -> HarnessSpec:
             "continuity": "exact-resume",
             "session_format": "codegem-jsonl-v1",
             "model_families": ["gemini", "gemma"],
-            "selection_warning": "CodeGem tools run with host process permissions, without an OS sandbox or approval prompts.",
+            "selection_warning": "No approval prompts: CodeGem runs tools without asking. The OS sandbox still applies.",
         },
     )
 
@@ -345,8 +345,8 @@ def pipy_template(*, name: str = "pipy") -> HarnessSpec:
             "continuity": "exact-resume",
             "session_format": "pi-jsonl-v3",
             "selection_warning": (
-                "Pure host permissions: PiPy runs tools with the permissions of "
-                "the process, with no approval prompts and no sandbox, matching pi."
+                "No approval prompts: PiPy runs tools without asking and has no "
+                "execution policy, matching pi. The OS sandbox still applies."
             ),
         },
     )

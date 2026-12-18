@@ -88,7 +88,8 @@ def test_the_template_declares_the_posture_it_has():
     assert spec.execution_policy.approval_profile == "none"
     assert spec.execution_policy.sandbox == "none"
     assert spec.metadata["pure_permissions"] is True
-    assert "Pure host permissions" in spec.metadata["selection_warning"]
+    assert "No approval prompts" in spec.metadata["selection_warning"]
+    assert "OS sandbox still applies" in spec.metadata["selection_warning"]
 
 
 def test_the_adapter_declares_no_approvals():

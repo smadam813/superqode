@@ -15,7 +15,7 @@ class CodeGemHarnessBackend(PiPyHarnessBackend):
         supports_mcp=False,
         supports_no_tool=True,
         notes=(
-            "Six coding tools, or an explicit no-tool session. Coding tools use host process permissions.",
+            "Six coding tools, or an explicit no-tool session. Coding tools run without approval prompts, under the OS sandbox.",
         ),
     )
 
