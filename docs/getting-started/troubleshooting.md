@@ -267,6 +267,27 @@ execution_policy:
     - uv run pytest
 ```
 
+### "No OS sandbox is available on this host"
+
+The OS sandbox is on by default and SuperQode refuses to run model-issued
+commands when the host cannot provide one. It does not run them unconfined.
+
+- **Linux:** install Bubblewrap (`bwrap`) and enable unprivileged user namespaces, then run `superqode sandbox doctor local-os`.
+- **Windows:** there is no sandbox backend. Run SuperQode inside WSL, or choose to run without isolation.
+- **To run without isolation:** start with `--sandbox danger-full-access`, use `:sandbox danger-full-access` in the TUI, or set `SUPERQODE_SANDBOX=danger-full-access`.
+
+### A command cannot read a file or write outside the project
+
+In the default `workspace-write` mode, commands and file tools write only to the
+workspace, temporary directories and package caches, and cannot read credential
+locations such as `~/.ssh`, `~/.aws` and `~/.config/gh`.
+
+- Add a build or cache directory under `sandbox.allow_write` in `~/.superqode.yaml`.
+- Git over SSH fails because `~/.ssh` is denied. Use an HTTPS remote, or run that operation with `danger-full-access`.
+- A command that needs an API key from your environment does not receive secret-named variables. List the name in `SUPERQODE_SHELL_ENV_ALLOW`.
+
+See [Safety and Permissions](../advanced/safety-permissions.md#os-sandbox).
+
 ### A tool call is waiting for approval
 
 In the TUI:

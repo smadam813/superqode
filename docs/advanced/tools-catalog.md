@@ -59,7 +59,7 @@ All edit paths share the same post-edit verification: fast per-file diagnostics 
 
 ## Shell
 
-**`bash`** runs one-shot commands. Output beyond the model-sized cap is spilled to disk in full and replaced with a head+tail preview plus the spill path (nothing is ever lost to truncation). `run_in_background: true` starts the command as a persistent session and returns its `session_id` immediately. Commands pass through the [exec policy and env policy](policies.md) before running, and through the OS sandbox (Seatbelt/bwrap) when one is active.
+**`bash`** runs one-shot commands. Output beyond the model-sized cap is spilled to disk in full and replaced with a head+tail preview plus the spill path (nothing is ever lost to truncation). `run_in_background: true` starts the command as a persistent session and returns its `session_id` immediately. Commands pass through the [exec policy and env policy](policies.md) before running, and run inside the OS sandbox (Seatbelt/bwrap), which is on by default.
 
 **`shell_session`** drives persistent interactive processes: REPLs, dev servers, debuggers, anything that prompts on stdin. PTY-backed on POSIX.
 

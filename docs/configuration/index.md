@@ -174,7 +174,7 @@ superqode harness doctor --spec harness.yaml
 | --- | --- |
 | `SUPERQODE_PROVIDER` | Default provider for headless mode |
 | `SUPERQODE_MODEL` | Default model for headless mode |
-| `SUPERQODE_SANDBOX` | Local command sandbox mode |
+| `SUPERQODE_SANDBOX` | Local command sandbox mode: `workspace-write` (default), `read-only` or `danger-full-access` |
 | `SUPERQODE_SEARCH_ROOTS` | Extra read-only repo roots that search and read tools may access |
 | `SUPERQODE_DS4_WARMUP` | Set `0` or `false` to skip DS4 warm-up |
 | `OPENAI_API_KEY` | OpenAI API key |

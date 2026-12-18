@@ -54,9 +54,9 @@ Every `SUPERQODE_*` variable in one place. Most behavior is configurable per-har
 | Variable | Values | Default | Effect |
 |---|---|---|---|
 | `SUPERQODE_EXEC_POLICY` | path | unset | Explicit exec-policy YAML, prepended to project (`.superqode/execpolicy.yaml`) and user (`~/.superqode/execpolicy.yaml`) rules. |
-| `SUPERQODE_SHELL_ENV_POLICY` | `inherit`/`filter-secrets` | `inherit` | Strip secret-looking env vars (`*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, ...) from spawned shell commands. |
+| `SUPERQODE_SHELL_ENV_POLICY` | `filter-secrets`/`inherit` | `filter-secrets` | Strip secret-looking env vars (`*API_KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*CREDENTIAL*`, `*AUTH*`, ...) from model-run commands. `inherit` opts out and passes the full environment. |
 | `SUPERQODE_SHELL_ENV_ALLOW` | names (`,`-sep) | unset | Exceptions kept when filtering secrets. |
-| `SUPERQODE_SANDBOX` | mode | off | OS sandbox for shell commands (macOS Seatbelt / Linux bwrap). |
+| `SUPERQODE_SANDBOX` | `workspace-write`/`read-only`/`danger-full-access` (alias `off`) | `workspace-write` | OS sandbox mode for model-run commands and tools (macOS Seatbelt / Linux bwrap). Overridden by `--sandbox` and `:sandbox`. Commands are refused when the mode needs a backend the host lacks. See [Safety & Permissions](../advanced/safety-permissions.md#os-sandbox). |
 | `SUPERQODE_ORG_POLICY` | path | unset | Load the organization-level contextual policy applied before project and harness policy. |
 | `SUPERQODE_NET_STRICT` | `0`/`1` | off | Restrict network tools to the configured destination allowlist. |
 | `SUPERQODE_NET_ALLOW` | domains (`,`-sep) | unset | Add domains to the default network destination allowlist. |

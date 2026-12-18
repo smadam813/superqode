@@ -79,7 +79,7 @@ The run executes in a disposable git worktree; your checkout is untouched and th
 #!/usr/bin/env bash
 set -euo pipefail
 export SUPERQODE_DEFERRED_TOOLS=auto          # small prompt for the local model
-export SUPERQODE_SHELL_ENV_POLICY=filter-secrets
+export SUPERQODE_SHELL_ENV_POLICY=filter-secrets  # the default; set here so the job is explicit
 
 superqode -p --mode json \
   --provider ollama --model gemma4 \

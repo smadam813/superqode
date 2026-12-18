@@ -5,14 +5,49 @@ description: Configure local, container, cloud, and experimental sandbox backend
 
 # Sandboxes
 
-Run `superqode sandbox doctor` before selecting a backend. Local execution is
-the default path; cloud providers are explicit integrations.
+Run `superqode sandbox doctor` before selecting a backend. Local execution
+inside the OS sandbox is the default path; cloud providers are explicit
+integrations.
+
+## Local OS sandbox (default)
+
+The local OS sandbox is on by default. Commands and tools that a model starts
+run in `workspace-write` mode through macOS Seatbelt (`sandbox-exec`) or Linux
+Bubblewrap (`bwrap`).
+
+| Mode | Behaviour |
+| --- | --- |
+| `workspace-write` (default) | Reads anywhere except a deny-list of credential locations. Writes only to the workspace, temporary directories, package caches and your `sandbox.allow_write` paths. Direct network is allowed in this release. |
+| `read-only` | Same reads. No workspace writes and no network. |
+| `danger-full-access` (alias `off`) | No sandbox. You must choose it explicitly. |
+
+Select a mode with `--sandbox <mode>`, `:sandbox <mode>` in the TUI,
+`SUPERQODE_SANDBOX`, or `sandbox.mode` in `~/.superqode.yaml`. A project's
+`superqode.yaml` and governance `guardrails.sandbox` can tighten the mode and
+add `deny_read` paths. They cannot loosen it.
+
+!!! warning "Breaking change: no backend means no commands"
+    SuperQode fails closed. On a host without a backend, model-issued commands
+    are refused with a message that explains how to proceed. Linux needs
+    `bwrap` and unprivileged user namespaces. Windows has no backend at all:
+    choose `danger-full-access` explicitly, or use WSL.
+
+| Platform | Backend | Requirement |
+| --- | --- | --- |
+| macOS | Seatbelt (`sandbox-exec`) | Built in. Apple has deprecated `sandbox-exec`; it is still the mechanism used. |
+| Linux | Bubblewrap (`bwrap`) | Install `bwrap` and enable unprivileged user namespaces. |
+| Windows | None | Use WSL, or choose `danger-full-access`. |
+
+Network egress filtering through a host allow-list and a container mode are
+planned. Neither is in this release. Read the full reference, including the
+credential deny-list and the known limits, in
+[Safety and Permissions](../advanced/safety-permissions.md#os-sandbox).
 
 ## Core and popular backends
 
 | Sandbox | Install | Authentication | First run |
 | --- | --- | --- | --- |
-| Local OS | **Included**; uses macOS Seatbelt or Linux Bubblewrap when available | None | `superqode sandbox doctor local-os` |
+| Local OS | **Included and on by default**; uses macOS Seatbelt or Linux Bubblewrap | None | `superqode sandbox doctor local-os` |
 | Docker | Install the Docker CLI and daemon | None | `superqode sandbox run docker --image python:3.12 -- pytest -q` |
 | Podman | Install Podman | None | `superqode sandbox doctor podman` |
 | Apple Container | Install the Apple `container` CLI; status support is experimental | None | `superqode sandbox doctor apple-container` |

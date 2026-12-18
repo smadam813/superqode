@@ -870,16 +870,20 @@ you can mix providers in one comparison.
 
 ## Command Sandbox
 
-`:sandbox` shows the active local command sandbox (mode, backend, and whether it
-is currently confining commands). Switch modes for the session with
-`:sandbox <mode>`:
+The command sandbox is on by default in `workspace-write` mode. `:sandbox` shows
+the active local command sandbox (mode, backend, and whether it is currently
+confining commands). Switch modes for the session with `:sandbox <mode>`:
 
 ```text
-:sandbox                   # show status
-:sandbox workspace-write   # confine writes to the workspace
-:sandbox read-only         # no writes outside temp, no network
-:sandbox off               # disable
+:sandbox                      # show status
+:sandbox workspace-write      # default: confine writes to the workspace, temp and package caches
+:sandbox read-only            # no writes outside temp, no network
+:sandbox danger-full-access   # no sandbox (alias: off)
 ```
+
+A `:sandbox <mode>` choice overrides `SUPERQODE_SANDBOX` and `~/.superqode.yaml`
+for the session. When no sandbox backend is available, commands are refused
+until you choose `danger-full-access`.
 
 See [Safety & Permissions](safety-permissions.md) for what each mode enforces.
 

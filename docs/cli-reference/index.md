@@ -327,10 +327,17 @@ superqode harness graph <run-id>
 superqode harness graph <run-id> --json
 ```
 
+OS sandbox modes (`workspace-write` is the default):
+
+```bash
+superqode --sandbox workspace-write
+superqode -p --sandbox read-only "review this repository"
+superqode -p --sandbox danger-full-access "push the release branch over SSH"
+```
+
 Sandbox capability profiles:
 
 ```bash
-superqode -p --sandbox read-only "review this repository"
 superqode -p --sandbox no-shell "make a small docs edit"
 superqode -p --sandbox git-worktree "try an isolated implementation"
 superqode -p --sandbox docker "run tests in a container-isolated profile"

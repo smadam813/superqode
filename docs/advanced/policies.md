@@ -51,14 +51,14 @@ superqode -p "run the test suite"   # pytest now runs without a prompt
 
 ## Shell env policy: keep secrets out of spawned commands
 
-By default spawned commands inherit your full environment. Opt in to secret filtering and a prompt-injected `printenv` exfiltrates nothing:
+Secret filtering is the default (`filter-secrets`), so a prompt-injected `printenv` in a model-run command does not print your API keys. Earlier releases passed the full environment unless you opted in.
 
 ```bash
-export SUPERQODE_SHELL_ENV_POLICY=filter-secrets
 export SUPERQODE_SHELL_ENV_ALLOW=OPENAI_API_KEY   # exceptions, comma-separated
+export SUPERQODE_SHELL_ENV_POLICY=inherit         # opt out: pass the full environment
 ```
 
-Variables whose names match `*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*CREDENTIAL*`, `*AUTH*` are dropped from `bash` and `shell_session` children. `SSH_AUTH_SOCK` is always kept (it's a socket path, not a secret).
+Variables whose names contain `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `CREDENTIAL` or `AUTH` are dropped from model-run commands. `SSH_AUTH_SOCK` is always kept (it's a socket path, not a secret). A governance bundle can require `filter-secrets`; it cannot loosen the policy to `inherit`.
 
 ## `request_permissions`: escalation with consent
 
@@ -89,7 +89,11 @@ The manager also auto-allows known read-only commands (`ls`, `git status`, and s
 
 ## OS sandbox
 
-With `SUPERQODE_SANDBOX` set, even auto-approved commands are confined by the OS through macOS Seatbelt (`sandbox-exec`) or Linux Bubblewrap (`bwrap`), so they cannot write outside the project. Harness specs select sandbox modes per run (`execution_policy.sandbox`); `superqode harness doctor` verifies the backend is available.
+The OS sandbox is on by default in `workspace-write` mode. Even auto-approved commands are confined by the OS through macOS Seatbelt (`sandbox-exec`) or Linux Bubblewrap (`bwrap`): they cannot write outside the workspace, temporary directories and package caches, and they cannot read a deny-list of credential locations such as `~/.ssh` and `~/.aws`. Direct network access is still allowed in this mode.
+
+Choose a mode with `--sandbox <mode>`, `:sandbox <mode>`, `SUPERQODE_SANDBOX` or `sandbox.mode` in `~/.superqode.yaml`. `read-only` removes workspace writes and network. `danger-full-access` removes the sandbox and must be your explicit choice. When no backend is available, commands are refused instead of running unconfined; this includes every Windows host outside WSL. See [Safety & Permissions](safety-permissions.md#os-sandbox) for the full rules and known limits.
+
+Harness specs select sandbox backends per run (`execution_policy.sandbox`); `superqode harness doctor` verifies the backend is available.
 
 ## Loop-level guards
 

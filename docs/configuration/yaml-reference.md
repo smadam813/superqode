@@ -60,6 +60,7 @@ mcp_servers: {}
 | `model_aliases` | object | No | `{}` | Short aliases for model references |
 | `mcp_servers` | object | No | `{}` | MCP server definitions |
 | `mcpServers` | object | No | `{}` | Compatibility spelling for MCP server definitions |
+| `sandbox` | object or string | No | `workspace-write` | OS sandbox policy: `mode`, `deny_read`, `allow_write`, `network.allow`. See [`sandbox`](#sandbox) |
 | `legacy` | object | No | `{}` | Compatibility bucket for old config data |
 
 ---
@@ -294,6 +295,37 @@ mcp_servers:
 | `url` | string | `null` | HTTP or SSE endpoint |
 | `headers` | object | `{}` | HTTP headers |
 | `timeout` | number | `30.0` | Request timeout in seconds |
+
+---
+
+## `sandbox`
+
+The OS sandbox policy for commands and tools that a model starts. The full
+policy is read from `~/.superqode.yaml`. A project's `./superqode.yaml` can only
+tighten `mode` and add `deny_read` paths; its `allow_write` and `network.allow`
+entries are ignored.
+
+```yaml
+sandbox:
+  mode: workspace-write        # workspace-write | read-only | danger-full-access
+  deny_read:
+    - ~/.npmrc
+  allow_write:
+    - ~/Developer/shared-build-cache
+  network:
+    allow:
+      - registry.npmjs.org
+```
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `mode` | string | `workspace-write` | `workspace-write`, `read-only`, or `danger-full-access` (alias `off`). `--sandbox`, `:sandbox` and `SUPERQODE_SANDBOX` take precedence |
+| `deny_read` | array | `[]` | Paths added to the built-in credential deny-list |
+| `allow_write` | array | `[]` | Extra writable directories in `workspace-write` (user config only) |
+| `network.allow` | array | `[]` | Hosts for the egress allow-list (user config only). Recorded in this release; enforcement is planned |
+
+`sandbox: read-only` is shorthand for `sandbox: {mode: read-only}`. See
+[Safety and Permissions](../advanced/safety-permissions.md#os-sandbox).
 
 ---
 
