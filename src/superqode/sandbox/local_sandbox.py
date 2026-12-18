@@ -38,6 +38,7 @@ from .policy import (
     SandboxUnavailable,
     VALID_MODES as _VALID_MODES,
     git_metadata,
+    submodule_git_dirs,
     normalize_mode,
     resolve_policy,
     writable_roots,
@@ -480,12 +481,10 @@ def build_sandboxed_argv(
         # renaming a lock file onto it, which a bind mount refuses.
         protected = list(git.protected)
         for gitdir in git.dirs:
-            modules = gitdir / "modules"
-            if modules.is_dir():
-                for head in sorted(modules.rglob("HEAD")):
-                    protected += [
-                        head.parent / n for n in ("config", "config.worktree", "hooks", "commondir")
-                    ]
+            for module in submodule_git_dirs(gitdir):
+                protected += [
+                    module / n for n in ("config", "config.worktree", "hooks", "commondir")
+                ]
         for path in dict.fromkeys(protected):
             if path.is_symlink():
                 continue
