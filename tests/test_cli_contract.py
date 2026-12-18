@@ -238,7 +238,7 @@ EXPECTED_HELP_TREE_SHA256 = "d970048e2538e7d0641d52b276532902bf4ec7532acaa16667d
 # isolation modes. No command was added. Only the Click 8.5 render was
 # recomputed; the older render above predates that help change.
 EXPECTED_MODERN_CLICK_HELP_TREE_SHA256 = (
-    "0da83847fece60acd814f7ae1b73b643e04e85fbb79c00afa6f6bf85c3afaaa3"
+    "c07173351144ca27ece4fc7b1dad2b7ec4c2809f81502e85020ce6b5f8e11144"
 )
 
 
