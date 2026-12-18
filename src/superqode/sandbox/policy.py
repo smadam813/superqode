@@ -347,6 +347,41 @@ class GitMetadata:
 
 
 _GIT_CONFIG_NAMES = ("config", "config.worktree")
+# ``commondir`` and ``gitdir`` are the pointers that say where a linked
+# worktree's repository lives. They decide what is writable, so sandboxed work
+# must not be able to rewrite them.
+_GIT_PROTECTED_NAMES = (*_GIT_CONFIG_NAMES, "hooks", "commondir", "gitdir")
+
+
+def _linked_git_dirs(marker: Path) -> list[Path]:
+    """Git directories for a linked worktree whose ``.git`` is the file *marker*.
+
+    A ``.git`` file is one line of text inside the workspace, so sandboxed work
+    can write one that points anywhere. It is believed only when the directory
+    it names is a real worktree entry that points back at this exact file and
+    sits under its repository's ``worktrees`` directory. Neither of those can
+    be forged from inside the sandbox.
+    """
+    try:
+        text = marker.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return []
+    if not text.startswith("gitdir:"):
+        return []
+    raw = Path(text[len("gitdir:") :].strip())
+    gitdir = _safe_resolve(raw if raw.is_absolute() else marker.parent / raw)
+    try:
+        back = Path((gitdir / "gitdir").read_text(encoding="utf-8").strip())
+        common_raw = Path((gitdir / "commondir").read_text(encoding="utf-8").strip())
+    except OSError:
+        return []
+    back = _safe_resolve(back if back.is_absolute() else gitdir / back)
+    if back != _safe_resolve(marker):
+        return []
+    common = _safe_resolve(common_raw if common_raw.is_absolute() else gitdir / common_raw)
+    if gitdir.parent != common / "worktrees":
+        return []
+    return [gitdir, common]
 
 
 def git_metadata(cwd: Path | str) -> GitMetadata:
@@ -360,24 +395,13 @@ def git_metadata(cwd: Path | str) -> GitMetadata:
         if marker.is_dir():
             dirs = [marker]
         elif marker.is_file():
-            try:
-                text = marker.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
+            dirs = _linked_git_dirs(marker)
+            if not dirs:
                 return GitMetadata()
-            if not text.startswith("gitdir:"):
-                return GitMetadata()
-            gitdir = Path(text[len("gitdir:") :].strip())
-            gitdir = _safe_resolve(gitdir if gitdir.is_absolute() else directory / gitdir)
-            dirs = [gitdir]
-            try:
-                common = Path((gitdir / "commondir").read_text(encoding="utf-8").strip())
-                dirs.append(_safe_resolve(common if common.is_absolute() else gitdir / common))
-            except OSError:
-                pass
         else:
             continue
         dirs = list(dict.fromkeys(dirs))
-        protected = [root / name for root in dirs for name in (*_GIT_CONFIG_NAMES, "hooks")]
+        protected = [root / name for root in dirs for name in _GIT_PROTECTED_NAMES]
         return GitMetadata(tuple(dirs), tuple(protected))
     return GitMetadata()
 

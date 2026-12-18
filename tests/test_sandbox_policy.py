@@ -204,6 +204,7 @@ def test_linked_worktree_git_directories_are_writable_but_protected(home, tmp_pa
     worktree = tmp_path / "wt"
     worktree.mkdir()
     (worktree / ".git").write_text(f"gitdir: {gitdir}\n")
+    (gitdir / "gitdir").write_text(f"{worktree / '.git'}\n")
 
     meta = policy.git_metadata(worktree)
     assert meta.dirs == (gitdir.resolve(), (main / ".git").resolve())
@@ -217,3 +218,37 @@ def test_linked_worktree_git_directories_are_writable_but_protected(home, tmp_pa
 def test_a_new_repository_inside_the_workspace_is_not_blocked(home, project):
     # `git init newproj` must work: only the workspace's own repository is protected.
     assert confine_write("newproj/.git/config", project)
+
+
+def test_a_forged_git_file_does_not_make_its_target_writable(home, project, tmp_path):
+    # Sandboxed work can write a .git file. It must not turn that into write
+    # access to wherever the file points.
+    (project / ".git").write_text(f"gitdir: {home}\n")
+    assert policy.git_metadata(project) == policy.GitMetadata()
+    assert home not in writable_roots(project)
+    with pytest.raises(SandboxViolation):
+        confine_write(home / "owned.txt", project)
+
+    # Pointing at another checkout's real worktree entry is refused too: that
+    # entry points back at its own worktree, not at this workspace.
+    main = _repo(tmp_path / "main")
+    other = main / ".git/worktrees/other"
+    other.mkdir(parents=True)
+    (other / "commondir").write_text("../..\n")
+    (other / "gitdir").write_text(f"{tmp_path / 'elsewhere' / '.git'}\n")
+    (project / ".git").write_text(f"gitdir: {other}\n")
+    assert policy.git_metadata(project) == policy.GitMetadata()
+
+
+def test_worktree_pointer_files_are_write_protected(home, tmp_path):
+    main = _repo(tmp_path / "main")
+    gitdir = main / ".git/worktrees/wt"
+    gitdir.mkdir(parents=True)
+    (gitdir / "commondir").write_text("../..\n")
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    (worktree / ".git").write_text(f"gitdir: {gitdir}\n")
+    (gitdir / "gitdir").write_text(f"{worktree / '.git'}\n")
+    for name in ("commondir", "gitdir"):
+        with pytest.raises(SandboxViolation):
+            confine_write(gitdir / name, worktree)
