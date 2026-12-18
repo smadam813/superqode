@@ -5,6 +5,13 @@ MCP stdio servers, peer agents, the RLM kernel) goes through this module, so
 the isolation policy and the shell environment policy are applied in one
 place. A repository test fails when a new spawn site bypasses it.
 
+Network: a confined spawn in a networked mode can reach only the egress
+allow-list proxy (:mod:`superqode.sandbox.egress_proxy`). The proxy is started
+on the first such spawn, and the wrapped argv itself sets ``HTTP_PROXY``,
+``HTTPS_PROXY`` and ``ALL_PROXY`` (upper and lower case) and clears
+``NO_PROXY`` for the child, so callers of :func:`wrap_command` and
+:func:`sandboxed_argv`, which build their own environment, get it too.
+
 All helpers raise :class:`~superqode.sandbox.policy.SandboxUnavailable` when
 the policy requires confinement and the host cannot provide it. Callers must
 let that propagate to the user; never fall back to an unconfined spawn.
@@ -13,7 +20,14 @@ Trusted-caller keywords, common to all helpers:
 
 ``mode``            override the policy mode for this spawn (never loosen it
                     on a model's say-so).
-``allow_network``   force network on or off for this spawn.
+``allow_network``   False: no network for this spawn. True: allow-listed
+                    egress through the host proxy, in any confined mode. A
+                    confined process never gets direct network; see
+                    :func:`~superqode.sandbox.local_sandbox.build_sandboxed_argv`.
+``allowed_hosts``   egress allow-list entries for this spawn only (a peer
+                    agent's vendor hosts). Never model-supplied.
+``network_label``   name recorded with this spawn's refused destinations
+                    (the agent id). Empty for ordinary commands.
 ``extra_writable``  extra writable directories (a peer agent's state dir).
 ``allow_read``      paths exempt from the credential deny-list (that agent's
                     own login file).
@@ -51,6 +65,8 @@ def plan_spawn(
     extra_writable: Sequence[Path | str] = (),
     allow_read: Sequence[Path | str] = (),
     workspace: Path | str | None = None,
+    allowed_hosts: Sequence[str] = (),
+    network_label: str = "",
 ) -> SandboxPlan:
     """Plan a spawn of *argv* in *cwd* under the isolation policy."""
     return build_sandboxed_argv(
@@ -61,6 +77,8 @@ def plan_spawn(
         extra_writable=tuple(extra_writable),
         allow_read=tuple(allow_read),
         workspace=Path(workspace) if workspace is not None else None,
+        allowed_hosts=tuple(allowed_hosts),
+        network_label=network_label,
     )
 
 
@@ -105,7 +123,15 @@ def spawn_env(
 def _split(options: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     plan = {
         key: options.pop(key)
-        for key in ("mode", "allow_network", "extra_writable", "allow_read", "workspace")
+        for key in (
+            "mode",
+            "allow_network",
+            "extra_writable",
+            "allow_read",
+            "workspace",
+            "allowed_hosts",
+            "network_label",
+        )
         if key in options
     }
     env = {key: options.pop(key) for key in ("extra_env", "filter_env") if key in options}

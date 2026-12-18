@@ -77,9 +77,9 @@ def test_command_jobs_are_planned_through_the_sandbox(monkeypatch, tmp_path):
             commands.start(command, **options)
 
     assert all(argv[:2] == ["sandbox-exec", "-p"] for argv, _ in seen)
-    assert seen[0][0][3:] == [shutil.which("bash"), "--noprofile", "--norc", "-c", "echo hi"]
-    assert seen[1][0][3:] == ["/bin/sh", "-c", "echo hi"]
-    assert seen[2][0][3:] == ["echo", "hi; touch PWNED"]
+    assert seen[0][0][-5:] == [shutil.which("bash"), "--noprofile", "--norc", "-c", "echo hi"]
+    assert seen[1][0][-3:] == ["/bin/sh", "-c", "echo hi"]
+    assert seen[2][0][-2:] == ["echo", "hi; touch PWNED"]
     assert all("shell" not in kwargs for _, kwargs in seen)
     env = seen[2][1]["env"]
     # clean_env still applies (COOKIE is its rule), with the shared filter on top.
@@ -150,7 +150,7 @@ def test_host_gates_are_planned_through_the_sandbox_and_runner_is_untouched(monk
     (result,) = asyncio.run(run_completion_gates(("make test",), cwd=tmp_path, timeout=5))
     assert result.ok and result.stdout == "pass"
     assert seen["argv"][:2] == ["sandbox-exec", "-p"]
-    assert seen["argv"][3:] == ["/bin/sh", "-c", "make test"]
+    assert seen["argv"][-3:] == ["/bin/sh", "-c", "make test"]
     assert "EXAMPLE_API_KEY" not in seen["env"]
 
     # An isolated profile's runner is used as is: the host never spawns.

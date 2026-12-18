@@ -101,6 +101,10 @@ class IsolationPolicy:
     allow_write: tuple[Path, ...] = ()
     allowed_hosts: tuple[str, ...] = ()
     source: str = "default"
+    #: ``sandbox.network.allow_local`` in the user's config: sandboxed commands
+    #: may connect to servers on this machine's loopback (macOS; on Linux the
+    #: sandbox has a private loopback either way).
+    allow_local: bool = False
 
     @property
     def confined(self) -> bool:
@@ -108,7 +112,11 @@ class IsolationPolicy:
 
     @property
     def allow_network(self) -> bool:
-        """Direct network access. ``read-only`` denies it."""
+        """Whether sandboxed processes get any network. ``read-only`` denies it.
+
+        In ``workspace-write`` this means allow-listed egress through the
+        host proxy, not direct access.
+        """
         return self.mode != MODE_READ_ONLY
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -119,6 +127,7 @@ class IsolationPolicy:
             "deny_read": [str(path) for path in self.deny_read],
             "allow_write": [str(path) for path in self.allow_write],
             "allowed_hosts": list(self.allowed_hosts),
+            "allow_local": self.allow_local,
         }
 
 
@@ -304,6 +313,8 @@ def resolve_policy(cwd: Path | str | None = None) -> IsolationPolicy:
         allow_write=tuple(dict.fromkeys(allow_write)),
         allowed_hosts=tuple(dict.fromkeys(host.lower() for host in hosts)),
         source=source,
+        # User config only. A project file cannot open the host's loopback.
+        allow_local=network.get("allow_local") is True,
     )
 
 

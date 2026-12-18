@@ -110,7 +110,7 @@ def test_known_agent_keeps_only_its_own_login_state_and_key(
 
     argv, kwargs = captured[0]
     assert argv[:2] == ["sandbox-exec", "-p"]
-    assert argv[3:] == ["/bin/sh", "-c", "codex-acp"]
+    assert argv[-3:] == ["/bin/sh", "-c", "codex-acp"]
     profile = argv[2]
     denied = "\n".join(_denied(profile))
     # Its own login is readable; every other credential stays denied.
@@ -138,7 +138,7 @@ def test_launch_argv_is_wrapped_without_a_shell(home, captured, monkeypatch, tmp
     client = ACPClient(project_root=tmp_path, command="gemini --acp", launch_argv=[gemini, "--acp"])
     _start(client)
     argv, _ = captured[0]
-    assert argv[3:] == [gemini, "--acp"]
+    assert argv[-2:] == [gemini, "--acp"]
     assert str(home / ".gemini/oauth_creds.json") not in "\n".join(_denied(argv[2]))
     assert f'(subpath "{home / ".gemini"}")' in _write_block(argv[2])
 
@@ -498,7 +498,7 @@ def test_agent_terminal_cannot_choose_a_directory_outside_the_workspace(
             )
         )
     argv, kwargs = captured[0]
-    assert argv[:2] == ["sandbox-exec", "-p"] and argv[3:] == ["/bin/sh", "-c", "pwd"]
+    assert argv[:2] == ["sandbox-exec", "-p"] and argv[-3:] == ["/bin/sh", "-c", "pwd"]
     assert str(project.resolve()) in _write_block(argv[2])
     assert str(home / ".codex/auth.json") in "\n".join(_denied(argv[2]))
     assert kwargs["env"]["AGENT_TOKEN"] == "given"
@@ -612,7 +612,7 @@ def test_legacy_manager_launch_is_sandboxed_like_the_acp_client(
 
     assert connected is False and "captured" in manager.last_startup_error
     argv, kwargs = captured[0]
-    assert argv[:2] == ["sandbox-exec", "-p"] and argv[3:] == ["codex-acp", "--flag"]
+    assert argv[:2] == ["sandbox-exec", "-p"] and argv[-2:] == ["codex-acp", "--flag"]
     denied = "\n".join(_denied(argv[2]))
     assert str(home / ".codex/auth.json") not in denied
     assert str(home / ".claude/.credentials.json") in denied and str(home / ".ssh") in denied

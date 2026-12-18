@@ -7,8 +7,10 @@ reach the network.
 
 Modes (resolved by :mod:`superqode.sandbox.policy`):
 - ``workspace-write`` (default): read anywhere except credential locations,
-  write only to the workspace, temp and package caches.
-- ``read-only``: same reads, write only to temp, network denied.
+  write only to the workspace, temp and package caches. No direct network:
+  the only reachable address is the egress allow-list proxy
+  (:mod:`superqode.sandbox.egress_proxy`).
+- ``read-only``: same reads, write only to temp, no network at all.
 - ``off`` / ``danger-full-access``: no sandbox. An explicit user choice.
 
 ``build_sandboxed_command`` returns the argv to spawn. When the policy asks for
@@ -58,6 +60,10 @@ class SandboxPlan:
     applied: bool
     backend: str  # "seatbelt", "bwrap", or "none"
     reason: str = ""
+    #: "proxy" (allow-listed egress only), "offline", or "direct" (unconfined).
+    network: str = "direct"
+    #: Loopback port of the egress proxy as the child sees it, when proxied.
+    proxy_port: int | None = None
 
 
 def current_mode() -> str:
@@ -161,8 +167,23 @@ def _seatbelt_profile(
     write_denied: list[Path] = (),
     git_guard: list[Path] = (),
     agent_socket: Path | None = None,
+    proxy_port: int | None = None,
+    allow_local: bool = False,
 ) -> str:
-    """Build a Seatbelt (SBPL) profile: read all, write only to allowed roots."""
+    """Build a Seatbelt (SBPL) profile: read all, write only to allowed roots.
+
+    With *proxy_port* all network is denied, then three things are allowed
+    again: binding and accepting on local ports (so a development server can
+    start), and outbound TCP to that one loopback port, the egress proxy.
+    *allow_local* (the user's ``sandbox.network.allow_local``) widens outbound
+    to every loopback port. Unix-domain sockets stay denied, which includes
+    mDNSResponder: the child cannot resolve names itself, the proxy does, and
+    DNS cannot carry data out.
+
+    Seatbelt's address filter knows only ``localhost`` and ``*``, and applies
+    ``localhost`` loosely to listening sockets: a server the command binds to
+    ``0.0.0.0`` is reachable from other machines, as it would be unsandboxed.
+    """
     write_block = "\n".join(f"  (subpath {_sb(path)})" for path in writable)
     lines = [
         "(version 1)",
@@ -183,7 +204,16 @@ def _seatbelt_profile(
         _mach_deny(_LAUNCH_SERVICES),
         '(deny process-exec (literal "/bin/launchctl"))',
     ]
-    if not allow_network:
+    if proxy_port:
+        # Later rules win: deny everything, then re-allow what is listed above.
+        target = "*" if allow_local else str(int(proxy_port))
+        lines += [
+            "(deny network*)",
+            '(allow network-bind (local ip "localhost:*"))',
+            '(allow network-inbound (local ip "localhost:*"))',
+            f'(allow network-outbound (remote ip "localhost:{target}"))',
+        ]
+    elif not allow_network:
         lines.append("(deny network*)")
     for path in hidden:
         lines.append(f"(deny file-read* file-write* (subpath {_sb(path)}))")
@@ -291,6 +321,8 @@ def build_sandboxed_argv(
     extra_writable: tuple = (),
     allow_read: tuple = (),
     workspace: Path | None = None,
+    allowed_hosts: tuple = (),
+    network_label: str = "",
 ) -> SandboxPlan:
     """Plan a sandboxed spawn of *shell_argv*.
 
@@ -302,6 +334,28 @@ def build_sandboxed_argv(
     peer agent's own state directory). *allow_read* exempts paths from the
     credential deny-list (that agent's own login file). Both are for trusted
     callers; never pass model-supplied values.
+
+    *allow_network* never grants direct network to a confined process:
+
+    - ``None`` follows the mode: ``workspace-write`` gets allow-listed egress
+      through the host proxy, ``read-only`` gets no network.
+    - ``False`` means no network at all.
+    - ``True`` (a trusted caller asking for network, in any confined mode)
+      means allow-listed egress through the proxy, the same as the
+      ``workspace-write`` default. Peer agents pass it, so they keep their
+      model provider in ``read-only``. Only ``danger-full-access`` is direct.
+
+    *allowed_hosts* are egress allow-list entries for this spawn alone (a
+    peer agent's vendor hosts, from :mod:`.agent_profiles`). The proxy gives
+    each distinct set its own loopback listener and this spawn's sandbox
+    permits only that one, so no other process gains those hosts.
+    *network_label* names the spawn in the record of refused destinations.
+    Both are for trusted callers.
+
+    When proxied, the returned argv also sets ``HTTP_PROXY``, ``HTTPS_PROXY``
+    and ``ALL_PROXY`` (both cases) and clears ``NO_PROXY`` for the child, so
+    this holds for every caller whatever environment it passes. If the proxy
+    cannot start, the spawn runs with no network (``plan.reason`` says so).
     """
     root = Path(workspace) if workspace is not None else Path(cwd)
     policy = resolve_policy(root)
@@ -346,10 +400,17 @@ def build_sandboxed_argv(
     write_denied = list(protected_write_paths())
     agent_socket = _agent_socket()
 
+    proxy, reason = None, ""
+    if allow_network:
+        proxy, reason = _egress_endpoint(
+            allowed_hosts, label=network_label, unix_socket=backend == "bwrap"
+        )
+    network = "proxy" if proxy is not None else "offline"
+
     if backend == "seatbelt":
         profile = _seatbelt_profile(
             cwd,
-            allow_network=allow_network,
+            allow_network=False,
             writable=writable,
             hidden=hidden,
             boundary=boundary,
@@ -357,9 +418,22 @@ def build_sandboxed_argv(
             write_denied=write_denied,
             git_guard=git_guard,
             agent_socket=agent_socket,
+            proxy_port=proxy.port if proxy is not None else None,
+            allow_local=policy.allow_local,
         )
-        argv = ["sandbox-exec", "-p", profile, *shell_argv]
-        return SandboxPlan(argv=argv, applied=True, backend="seatbelt")
+        argv = ["sandbox-exec", "-p", profile]
+        if proxy is not None:
+            argv += _env_prefix(proxy.port, shell_argv)
+        else:
+            argv += shell_argv
+        return SandboxPlan(
+            argv=argv,
+            applied=True,
+            backend="seatbelt",
+            reason=reason,
+            network=network,
+            proxy_port=proxy.port if proxy is not None else None,
+        )
 
     # Linux bubblewrap: read-only bind the whole FS, rebind writable roots rw.
     # The host's temp directories are shared, not replaced by a private tmpfs:
@@ -436,10 +510,93 @@ def build_sandboxed_argv(
             argv += ["--tmpfs", str(path)]
         elif path.exists():
             argv += ["--ro-bind", "/dev/null", str(path)]
-    if not allow_network:
-        argv += ["--unshare-net"]
-    argv += ["--die-with-parent", "--chdir", str(cwd), *shell_argv]
-    return SandboxPlan(argv=argv, applied=True, backend="bwrap")
+    # Always a private network namespace with its own loopback. Allow-listed
+    # egress reaches the host proxy through its Unix socket, relayed from a
+    # loopback port inside the namespace by the forwarder that wraps the
+    # command.
+    argv += ["--unshare-net"]
+    from .egress_proxy import socket_directory
+
+    sockets = socket_directory()
+    if sockets:
+        # Every scope's socket lives here, under the shared temp directory.
+        # Hide them all, then show this spawn the one it is entitled to.
+        argv += ["--tmpfs", sockets]
+    inner = list(shell_argv)
+    if proxy is not None:
+        from .egress_proxy import PROXY_ENV_UNSET, proxy_environment
+
+        argv += ["--ro-bind", proxy.unix_path, proxy.unix_path]
+        for name, value in proxy_environment(proxy.port).items():
+            argv += ["--setenv", name, value]
+        for name in PROXY_ENV_UNSET:
+            argv += ["--unsetenv", name]
+        inner = [*_forwarder_argv(proxy.unix_path, proxy.port), *shell_argv]
+    argv += ["--die-with-parent", "--chdir", str(cwd), *inner]
+    return SandboxPlan(
+        argv=argv,
+        applied=True,
+        backend="bwrap",
+        reason=reason,
+        network=network,
+        proxy_port=proxy.port if proxy is not None else None,
+    )
+
+
+def _egress_endpoint(extra_hosts=(), *, label: str = "", unix_socket: bool):
+    """``(endpoint, "")`` or ``(None, reason)``. Never raises: failure means offline."""
+    try:
+        from . import egress_proxy
+
+        endpoint = egress_proxy.endpoint_for(extra_hosts, label=label, unix_socket=unix_socket)
+        if not endpoint.port or (unix_socket and not endpoint.unix_path):
+            raise OSError("the proxy did not report a listening address")
+        return endpoint, ""
+    except Exception as exc:  # noqa: BLE001 - fail closed: no proxy, no network
+        import logging
+
+        logging.getLogger(__name__).warning("sandbox egress proxy unavailable: %s", exc)
+        return None, f"egress proxy unavailable, network disabled: {exc}"
+
+
+def _env_prefix(port: int, shell_argv: list[str]) -> list[str]:
+    """``env`` argv that points the child at the proxy, followed by the command."""
+    from .egress_proxy import PROXY_ENV_UNSET, proxy_environment
+
+    prefix = ["/usr/bin/env"]
+    for name in PROXY_ENV_UNSET:
+        prefix += ["-u", name]
+    prefix += [f"{name}={value}" for name, value in proxy_environment(port).items()]
+    if shell_argv and "=" in shell_argv[0]:
+        # env would read a program path containing "=" as another assignment.
+        return [*prefix, "/bin/sh", "-c", 'exec "$@"', "sh", *shell_argv]
+    return [*prefix, *shell_argv]
+
+
+_forwarder_source_cache: str | None = None
+
+
+def _forwarder_argv(socket_path: str, port: int) -> list[str]:
+    """Argv prefix that runs the in-namespace forwarder, then the command.
+
+    The forwarder's source travels on the command line, so it does not have to
+    be readable at its installed path from inside the sandbox.
+    """
+    global _forwarder_source_cache
+    if _forwarder_source_cache is None:
+        _forwarder_source_cache = (Path(__file__).parent / "egress_forwarder.py").read_text(
+            encoding="utf-8"
+        )
+    return [
+        sys.executable,
+        "-I",
+        "-S",
+        "-c",
+        _forwarder_source_cache,
+        str(socket_path),
+        str(port),
+        "--",
+    ]
 
 
 def sandbox_status() -> dict:
@@ -458,7 +615,21 @@ def sandbox_status() -> dict:
         "deny_read": [str(path) for path in policy.deny_read],
         "writable": [str(path) for path in writable_roots(Path.cwd(), policy)],
         "allowed_hosts": list(policy.allowed_hosts),
+        "network": _network_status(policy, backend),
     }
+
+
+def _network_status(policy, backend: str) -> dict:
+    """How sandboxed commands reach the network under *policy*."""
+    from .egress_proxy import proxy_status
+
+    if policy.mode in (MODE_OFF, MODE_DANGER):
+        access = "direct"
+    elif policy.mode == MODE_READ_ONLY or backend == "none":
+        access = "offline"
+    else:
+        access = "proxy"
+    return {"access": access, "allow_local": policy.allow_local, **proxy_status(policy)}
 
 
 def build_verification_argv(argv: list[str], *, candidate: Path, scratch: Path) -> SandboxPlan:

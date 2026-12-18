@@ -40,13 +40,13 @@ def test_shell_commands_are_planned_through_the_sandbox(monkeypatch, tmp_path):
 
     Shell(tmp_path).run(["echo", "hi"], env={"GIVEN": "1"})
     assert seen["argv"][:2] == ["sandbox-exec", "-p"]
-    assert seen["argv"][3:] == ["echo", "hi"]
+    assert seen["argv"][-2:] == ["echo", "hi"]
     # Host secrets are filtered; what the caller passed for this command is kept.
     assert "EXAMPLE_API_KEY" not in seen["env"]
     assert seen["env"]["GIVEN"] == "1"
 
     Shell(tmp_path).run("echo hi")
-    assert seen["argv"][3:] == ["/bin/sh", "-c", "echo hi"]
+    assert seen["argv"][-3:] == ["/bin/sh", "-c", "echo hi"]
 
 
 def test_no_backend_refuses_the_command(monkeypatch, tmp_path):

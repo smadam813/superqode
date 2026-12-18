@@ -29,6 +29,8 @@ from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional
 from dataclasses import dataclass
 
+from superqode.sandbox.guarded_http import EgressDenied, guarded_urlopen
+
 from .base import Tool, ToolResult, ToolContext
 from .web_search.providers import SearchOptions, SearchResult
 
@@ -877,7 +879,9 @@ Useful for reading documentation, API responses, web pages, etc."""
 
             ctx = ssl.create_default_context()
 
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as response:
+            # Same egress decision as sandboxed commands, re-checked on every
+            # redirect hop. Private and metadata addresses are always refused.
+            with guarded_urlopen(req, timeout=timeout, context=ctx) as response:
                 content_type = response.headers.get("Content-Type", "")
 
                 # Read with size limit
@@ -900,6 +904,8 @@ Useful for reading documentation, API responses, web pages, etc."""
 
                 return {"content": text, "content_type": content_type, "truncated": truncated}
 
+        except EgressDenied as e:
+            return {"error": str(e)}
         except urllib.error.HTTPError as e:
             return {"error": f"HTTP {e.code}: {e.reason}"}
         except urllib.error.URLError as e:

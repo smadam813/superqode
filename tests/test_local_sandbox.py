@@ -125,7 +125,9 @@ def test_seatbelt_workspace_write_profile(monkeypatch):
     profile = plan.argv[2]
     assert "(deny file-write*)" in profile
     assert "/work/proj" in profile  # workspace is writable
-    assert "(deny network*)" not in profile  # network allowed in workspace-write
+    # No direct network in workspace-write: only the egress proxy's port.
+    assert "(deny network*)" in profile
+    assert f'(allow network-outbound (remote ip "localhost:{plan.proxy_port}"))' in profile
 
 
 def test_seatbelt_read_only_denies_network_and_workspace_write(monkeypatch):
@@ -145,7 +147,8 @@ def test_bwrap_workspace_write(monkeypatch):
     assert plan.argv[0] == "bwrap"
     assert "--ro-bind" in plan.argv
     assert "--bind" in plan.argv  # workspace bound rw
-    assert "--unshare-net" not in plan.argv  # network allowed
+    # Private network namespace; egress goes through the proxy's Unix socket.
+    assert "--unshare-net" in plan.argv and plan.network == "proxy"
 
 
 def test_bwrap_read_only_unshares_network(monkeypatch):

@@ -102,6 +102,8 @@ def _target_sandbox(command, cwd):
         "allow_read": allowance.allow_read,
         "extra_writable": allowance.extra_writable,
         "allow_network": True,
+        "allowed_hosts": allowance.hosts,
+        "network_label": allowance.agent_id if allowance.trusted else "",
     }
 
 

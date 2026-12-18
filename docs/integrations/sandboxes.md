@@ -85,3 +85,33 @@ surface.
 See [Sandbox Commands](../cli-reference/sandbox-commands.md) and
 [Safety and Permissions](../advanced/safety-permissions.md).
 
+## Network egress allow-list
+
+In the default `workspace-write` mode a sandboxed command has no direct network
+access. Its HTTP and HTTPS traffic goes through a proxy that SuperQode runs on
+`127.0.0.1`, which allows package registries, source hosts and the hosts you
+add, and refuses everything else, including loopback, private and cloud
+metadata addresses. `read-only` has no network. `danger-full-access` is
+unrestricted.
+
+How each backend enforces it:
+
+- **macOS (Seatbelt).** All network is denied except listening on local ports and outbound connections to the proxy's loopback port. Commands cannot resolve host names themselves. The proxy resolves them.
+- **Linux (Bubblewrap).** The command runs in its own network namespace (`--unshare-net`). The proxy's Unix socket is mounted into the sandbox, and a small forwarder inside the namespace relays `127.0.0.1:<port>` to it.
+
+A peer agent gets a proxy port of its own that also allows its vendor's hosts.
+Its sandbox permits that port alone.
+
+Allow another host with `:sandbox allow <host>` in the TUI or with
+`sandbox.network.allow` in `~/.superqode.yaml`:
+
+```yaml
+sandbox:
+  network:
+    allow:
+      - docs.example.com
+```
+
+Git over SSH, raw sockets and DNS lookups from the command are blocked. See
+[Network](../advanced/safety-permissions.md#network) for the default hosts, the
+entry forms, connections to this machine and the full list of limits.

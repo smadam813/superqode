@@ -6,7 +6,9 @@ gets exactly three allowances and nothing else:
 
 - its own login path is exempt from the credential deny-list,
 - its own state directory is writable,
-- its own key variables survive the secret-filtered environment.
+- its own key variables survive the secret-filtered environment,
+- its vendor's API and sign-in hosts are added to the egress allow-list, for
+  that agent's process only.
 
 Other agents' logins, ``~/.ssh``, cloud credentials and unrelated API keys
 stay out of reach. An agent that is not in the table gets no allowance at all.
@@ -34,6 +36,7 @@ The user can add to (never remove from) any agent's allowances in
           allow_read: [~/.my-agent/auth.json]
           allow_write: [~/.my-agent]
           env: [MY_AGENT_API_KEY]
+          hosts: [api.my-agent.example]   # egress allow-list entries
           # Only needed for a wrapper launch, which is otherwise unidentified:
           command: "npx -y my-agent acp"
 
@@ -76,6 +79,9 @@ class AgentProfile:
     env: tuple[str, ...] = ()
     #: The agent stores its login in the macOS login keychain.
     keychain: bool = False
+    #: Egress allow-list entries this agent needs: its vendor's API and
+    #: sign-in hosts. An entry covers the host and its subdomains.
+    hosts: tuple[str, ...] = ()
 
 
 # Identities, short names and commands come from ``agents/data/*.toml``. Key
@@ -91,6 +97,7 @@ AGENT_PROFILES: tuple[AgentProfile, ...] = (
         state_paths=(".claude", ".claude.json"),
         env=("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"),
         keychain=True,
+        hosts=("api.anthropic.com", "claude.ai", "console.anthropic.com"),
     ),
     AgentProfile(
         "codex",
@@ -99,6 +106,7 @@ AGENT_PROFILES: tuple[AgentProfile, ...] = (
         login_paths=(".codex/auth.json",),
         state_paths=(".codex",),
         env=("OPENAI_API_KEY", "CODEX_API_KEY"),
+        hosts=("api.openai.com", "chatgpt.com", "auth.openai.com"),
     ),
     AgentProfile(
         "gemini",
@@ -107,6 +115,12 @@ AGENT_PROFILES: tuple[AgentProfile, ...] = (
         login_paths=(".gemini/oauth_creds.json",),
         state_paths=(".gemini",),
         env=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        hosts=(
+            "generativelanguage.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "oauth2.googleapis.com",
+            "accounts.google.com",
+        ),
     ),
     AgentProfile(
         "grok",
@@ -115,6 +129,7 @@ AGENT_PROFILES: tuple[AgentProfile, ...] = (
         login_paths=(".grok/auth.json",),
         state_paths=(".grok",),
         env=("XAI_API_KEY", "GROK_CODE_XAI_API_KEY"),
+        hosts=("api.x.ai",),
     ),
     AgentProfile(
         "copilot",
@@ -124,6 +139,7 @@ AGENT_PROFILES: tuple[AgentProfile, ...] = (
         state_paths=(".copilot",),
         env=("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"),
         keychain=True,
+        hosts=("api.githubcopilot.com", "api.github.com", "github.com"),
     ),
     AgentProfile(
         "opencode",
@@ -184,6 +200,9 @@ class AgentAllowance:
     allow_read: tuple[Path, ...] = ()
     extra_writable: tuple[Path, ...] = ()
     env: tuple[str, ...] = ()
+    #: Egress allow-list entries for this launch only (vendor API and sign-in
+    #: hosts, plus the user's ``sandbox.acp.<id>.hosts``).
+    hosts: tuple[str, ...] = ()
     #: False when the launch could not be identified (a wrapper, or a program
     #: inside the workspace). ``agent_id`` is then only a display name and no
     #: allowance, bundled or user-configured, was applied.
@@ -193,7 +212,10 @@ class AgentAllowance:
         """How the user widens this agent's allowances."""
         if not self.agent_id:
             return "the sandbox section of ~/.superqode.yaml"
-        hint = f"sandbox.acp.{self.agent_id}.allow_read / allow_write / env in ~/.superqode.yaml"
+        hint = (
+            f"sandbox.acp.{self.agent_id}.allow_read / allow_write / env / hosts "
+            "in ~/.superqode.yaml"
+        )
         if not self.trusted:
             hint += (
                 f", together with sandbox.acp.{self.agent_id}.command set to the exact "
@@ -504,10 +526,12 @@ def allowance_for(
     allow_read: list[Path] = []
     writable: list[Path] = []
     env: list[str] = []
+    hosts: list[str] = []
     if profile is not None:
         allow_read += _home_paths(profile.login_paths)
         writable += _home_paths(profile.state_paths)
         env += profile.env
+        hosts += profile.hosts
         if profile.keychain and platform.system() == "Darwin":
             keychain = Path.home() / KEYCHAIN_PATH
             allow_read.append(keychain)
@@ -516,12 +540,14 @@ def allowance_for(
     allow_read += _user_paths(user.get("allow_read"))
     writable += _user_paths(user.get("allow_write"))
     env += [name for name in _policy._strings(user.get("env")) if name.strip()]
+    hosts += [host.strip().lower() for host in _policy._strings(user.get("hosts")) if host.strip()]
     return AgentAllowance(
         agent_id=agent_id,
         known=profile is not None,
         allow_read=tuple(dict.fromkeys(allow_read)),
         extra_writable=tuple(dict.fromkeys(writable)),
         env=tuple(dict.fromkeys(env)),
+        hosts=tuple(dict.fromkeys(hosts)),
         trusted=trusted,
     )
 
