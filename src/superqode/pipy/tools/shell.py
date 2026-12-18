@@ -3,7 +3,10 @@
 Ported from ``packages/coding-agent/src/core/tools/bash.ts`` and
 ``output-accumulator.ts`` of earendil-works/pi (MIT).
 
-Commands run with the permissions of the process, matching pi. Output streams
+Commands run under the isolation policy (``superqode.sandbox.spawn``) with the
+filtered shell environment, or under the stricter confinement an embedding host
+supplies. When confinement is required and unavailable the tool fails and
+nothing runs. Output streams
 to the model as it arrives, is truncated from the tail, and spills to a temp
 file when it exceeds the budget so nothing is silently lost.
 """
@@ -150,7 +153,12 @@ def create_bash_tool(
         if on_update is not None:
             on_update(AgentToolResult(content=[], details=None))
 
-        env = child_env({**os.environ, **(session_env or {})})
+        from superqode.sandbox.spawn import sandboxed_exec, spawn_env
+
+        from .host import confines_commands, prepare_command, prepare_env
+
+        # Secrets are filtered first; the host's own filter may add variables.
+        env = prepare_env(spawn_env(child_env({**os.environ, **(session_env or {})})))
         if os.name != "posix" and shell == DEFAULT_POSIX_SHELL:
             # pragma: no cover - Windows has no /bin/bash and no -c flag. Only
             # the untouched default is redirected, so an explicitly passed shell
@@ -158,21 +166,25 @@ def create_bash_tool(
             argv = [os.environ.get("COMSPEC", "cmd.exe"), "/c", command]
         else:
             argv = [shell, "-c", command]
-        from .host import prepare_command, prepare_env
-
-        env = prepare_env(env)
-        argv = prepare_command(argv, Path(cwd))
-        process = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=str(cwd),
+        process_options = {
             # The TUI owns the terminal. A command such as ``read`` must not
             # block on that stdin, or Escape can no longer reach the harness.
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            env=env,
-            start_new_session=os.name == "posix",
-        )
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.STDOUT,
+            "env": env,
+            "start_new_session": os.name == "posix",
+        }
+        if confines_commands():
+            # The host (a Factory worker scope) wraps the argv in its own
+            # sandbox and raises when it cannot. Wrapping it again would fail:
+            # a sandboxed process cannot apply a second profile.
+            argv = prepare_command(argv, Path(cwd))
+            process = await asyncio.create_subprocess_exec(*argv, cwd=str(cwd), **process_options)
+        else:
+            # Raises SandboxUnavailable when the policy needs an OS sandbox the
+            # host lacks. The loop reports it as a failed result; nothing runs.
+            process = await sandboxed_exec(argv, cwd, filter_env=False, **process_options)
 
         async def pump() -> None:
             assert process.stdout is not None

@@ -25,7 +25,7 @@ from ..messages import TextContent
 from ..signals import AbortSignal, is_aborted
 from ..types import JSONObject
 from .base import AgentTool, AgentToolResult, ToolUpdateCallback
-from .paths import json_schema, resolve_to_cwd
+from .paths import ACCESS_READ, json_schema, read_filter, resolve_to_cwd
 from .truncate import (
     DEFAULT_MAX_BYTES,
     GREP_MAX_LINE_LENGTH,
@@ -64,10 +64,19 @@ def _abort_if_needed(signal: AbortSignal | None) -> None:
         raise RuntimeError("Operation aborted")
 
 
-async def _run(command: list[str], cwd: Path) -> tuple[int, str]:
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        cwd=str(cwd),
+async def _run(command: list[str], workspace: Path) -> tuple[int, str]:
+    """Run a helper under the isolation policy of the tool's workspace.
+
+    Commands name their target directory in the argv, so the process always
+    runs in the workspace and the policy is the workspace's own. Raises
+    ``SandboxUnavailable`` when confinement is required and cannot be applied.
+    """
+    from superqode.sandbox.spawn import sandboxed_exec
+
+    process = await sandboxed_exec(
+        command,
+        workspace,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
     )
@@ -75,18 +84,29 @@ async def _run(command: list[str], cwd: Path) -> tuple[int, str]:
     return process.returncode or 0, stdout.decode("utf-8", errors="replace")
 
 
-async def _inside_git_repo(directory: Path) -> bool:
+async def _inside_git_repo(directory: Path, workspace: Path) -> bool:
     if shutil.which("git") is None:
         return False
-    code, output = await _run(["git", "rev-parse", "--is-inside-work-tree"], directory)
+    code, output = await _run(
+        ["git", "-C", str(directory), "rev-parse", "--is-inside-work-tree"], workspace
+    )
     return code == 0 and output.strip() == "true"
 
 
-async def _candidate_files(directory: Path) -> list[Path]:
+async def _candidate_files(directory: Path, workspace: Path) -> list[Path]:
     """Files worth searching, respecting .gitignore when git can tell us."""
-    if await _inside_git_repo(directory):
+    if await _inside_git_repo(directory, workspace):
         code, output = await _run(
-            ["git", "ls-files", "--cached", "--others", "--exclude-standard"], directory
+            [
+                "git",
+                "-C",
+                str(directory),
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+            workspace,
         )
         if code == 0:
             return [directory / line for line in output.splitlines() if line.strip()]
@@ -135,7 +155,7 @@ def create_grep_tool(cwd: str | Path) -> AgentTool:
     ) -> AgentToolResult:
         _abort_if_needed(signal)
         pattern = str(args["pattern"])
-        search_root = resolve_to_cwd(str(args.get("path") or "."), cwd)
+        search_root = resolve_to_cwd(str(args.get("path") or "."), cwd, ACCESS_READ)
         glob = args.get("glob")
         ignore_case = bool(args.get("ignoreCase", False))
         literal = bool(args.get("literal", False))
@@ -149,6 +169,7 @@ def create_grep_tool(cwd: str | Path) -> AgentTool:
             literal=literal,
             limit=limit + 1,
             signal=signal,
+            workspace=Path(cwd),
         )
 
         limit_reached = len(matches) > limit
@@ -237,6 +258,7 @@ async def _grep(
     literal: bool,
     limit: int,
     signal: AbortSignal | None,
+    workspace: Path,
 ) -> list[tuple[str, int, str]]:
     if shutil.which("rg"):
         command = ["rg", "--line-number", "--color=never", "--hidden", "--no-heading"]
@@ -247,7 +269,7 @@ async def _grep(
         if glob:
             command += ["--glob", glob]
         command += ["--max-count", str(limit), "--", pattern, str(root)]
-        code, output = await _run(command, root if root.is_dir() else root.parent)
+        code, output = await _run(command, workspace)
         if code in (0, 1):
             results: list[tuple[str, int, str]] = []
             for line in output.splitlines():
@@ -260,10 +282,14 @@ async def _grep(
 
     flags = re.IGNORECASE if ignore_case else 0
     matcher = re.compile(re.escape(pattern), flags) if literal else re.compile(pattern, flags)
-    files = [root] if root.is_file() else await _candidate_files(root)
+    files = [root] if root.is_file() else await _candidate_files(root, workspace)
+    # A file in the tree may be a link to a credential location.
+    readable = read_filter(workspace)
     results = []
     for path in files:
         _abort_if_needed(signal)
+        if not readable(path):
+            continue
         if glob and not fnmatch.fnmatch(path.name, glob) and not fnmatch.fnmatch(str(path), glob):
             continue
         try:
@@ -299,10 +325,10 @@ def create_find_tool(cwd: str | Path) -> AgentTool:
     ) -> AgentToolResult:
         _abort_if_needed(signal)
         pattern = str(args["pattern"])
-        root = resolve_to_cwd(str(args.get("path") or "."), cwd)
+        root = resolve_to_cwd(str(args.get("path") or "."), cwd, ACCESS_READ)
         limit = max(1, int(args.get("limit") or FIND_DEFAULT_LIMIT))
 
-        candidates = await _candidate_files(root)
+        candidates = await _candidate_files(root, Path(cwd))
         results: list[str] = []
         for path in candidates:
             _abort_if_needed(signal)
@@ -384,7 +410,7 @@ def create_ls_tool(cwd: str | Path) -> AgentTool:
         on_update: ToolUpdateCallback | None = None,
     ) -> AgentToolResult:
         _abort_if_needed(signal)
-        directory = resolve_to_cwd(str(args.get("path") or "."), cwd)
+        directory = resolve_to_cwd(str(args.get("path") or "."), cwd, ACCESS_READ)
         limit = max(1, int(args.get("limit") or LS_DEFAULT_LIMIT))
 
         if not directory.is_dir():

@@ -27,7 +27,14 @@ from .edit_diff import (
     restore_line_endings,
     strip_bom,
 )
-from .paths import display_path, json_schema, resolve_to_cwd, with_file_mutation_queue
+from .paths import (
+    ACCESS_READ,
+    ACCESS_WRITE,
+    display_path,
+    json_schema,
+    resolve_to_cwd,
+    with_file_mutation_queue,
+)
 from .truncate import DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size, truncate_head
 
 _IMAGE_SIGNATURES: tuple[tuple[bytes, str], ...] = (
@@ -80,7 +87,7 @@ def create_read_tool(cwd: str | Path, *, observations: FileObservations | None =
         path_arg = str(args["path"])
         offset = args.get("offset")
         limit = args.get("limit")
-        absolute = resolve_to_cwd(path_arg, cwd)
+        absolute = resolve_to_cwd(path_arg, cwd, ACCESS_READ)
 
         data = absolute.read_bytes()
         observations.record(absolute, data)
@@ -193,7 +200,7 @@ def create_write_tool(
         _abort_if_needed(signal)
         path_arg = str(args["path"])
         content = str(args["content"])
-        absolute = resolve_to_cwd(path_arg, cwd)
+        absolute = resolve_to_cwd(path_arg, cwd, ACCESS_WRITE)
 
         async def run() -> AgentToolResult:
             _abort_if_needed(signal)
@@ -286,7 +293,7 @@ def create_edit_tool(cwd: str | Path, *, observations: FileObservations | None =
         _abort_if_needed(signal)
         path_arg = str(args["path"])
         edits = [dict(edit) for edit in args["edits"]]  # type: ignore[union-attr]
-        absolute = resolve_to_cwd(path_arg, cwd)
+        absolute = resolve_to_cwd(path_arg, cwd, ACCESS_WRITE)
 
         async def run() -> AgentToolResult:
             _abort_if_needed(signal)

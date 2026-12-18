@@ -52,10 +52,11 @@ def test_tau_source_is_untouched():
 
 
 def test_pipy_never_imports_the_policy_stack():
+    # superqode.sandbox is allowed: the OS sandbox is the default for every
+    # process a model can start, PiPy's included. Approvals stay out.
     forbidden = {
         "superqode.approval",
         "superqode.permissions",
-        "superqode.sandbox",
         "superqode.tools",
         "superqode.agent",
         "superqode.app",

@@ -553,10 +553,12 @@ def test_tool_schemas_are_json_serialisable():
 
 
 def test_no_pipy_module_imports_superqode_policy():
-    """Nothing in superqode.pipy may reach for the approval or sandbox stack.
+    """Nothing in superqode.pipy may reach for the approval stack.
 
-    Checked against real imports rather than the file text, so a docstring
-    explaining the policy does not trip the guard.
+    The isolation policy (superqode.sandbox) is the exception: every process a
+    model can start is sandboxed by default, PiPy's included. Checked against
+    real imports rather than the file text, so a docstring explaining the
+    policy does not trip the guard.
     """
     import ast
     import pathlib
@@ -565,7 +567,6 @@ def test_no_pipy_module_imports_superqode_policy():
     forbidden_roots = {
         "superqode.approval",
         "superqode.permissions",
-        "superqode.sandbox",
         "superqode.tools",
         "superqode.agent",
         "textual",
