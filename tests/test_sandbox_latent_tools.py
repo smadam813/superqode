@@ -424,7 +424,7 @@ def test_antigravity_stdio_mcp_servers_are_wrapped(tmp_path, monkeypatch):
     stdio, remote = runtime._sdk_mcp_servers()
 
     assert stdio.name == "local-files" and remote.name == "remote"
-    assert stdio.command == "sandbox-exec"
+    assert stdio.command == "/usr/bin/sandbox-exec"
     assert stdio.args[-2:] == ["example-mcp", "--stdio"]
     assert stdio.env["SERVER_TOKEN"] == "configured"
     assert "EXAMPLE_API_KEY" not in stdio.env

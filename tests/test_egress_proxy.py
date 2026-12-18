@@ -34,6 +34,7 @@ from superqode.sandbox.policy import (
 PUBLIC = "93.184.216.34"
 HAS_BACKEND = ls._backend_for_platform() != "none"
 CURL = shutil.which("curl")
+BACKEND = ls._backend_for_platform()
 needs_enforcement = pytest.mark.skipif(
     not (HAS_BACKEND and CURL), reason="needs an OS sandbox backend and curl"
 )
@@ -472,7 +473,9 @@ def test_bwrap_workspace_write_unshares_net_and_wires_the_forwarder(monkeypatch,
         at = argv.index(name)
         assert argv[at - 1 : at + 2] == ["--setenv", name, url]
     for name in ("NO_PROXY", "no_proxy"):
-        assert argv[argv.index(name) - 1] == "--unsetenv"
+        # The loopback inside is the command's own: no proxy for it.
+        at = argv.index(name)
+        assert argv[at - 1 : at + 2] == ["--setenv", name, "localhost,127.0.0.1,::1"]
     chdir = argv.index("--chdir")
     source = (Path(ls.__file__).parent / "egress_forwarder.py").read_text()
     assert argv[chdir + 2 :] == [
@@ -636,6 +639,10 @@ def test_sandboxed_command_cannot_reach_metadata_or_loopback(tmp_path, upstream,
         f"http://localhost:{port}/",
         "http://10.0.0.1/",
     ):
+        if BACKEND == "bwrap" and ("127.0.0.1" in url or "localhost" in url):
+            # Goes to the command's own loopback, where nothing listens.
+            assert _curl(tmp_path, "-m", "5", url).returncode != 0, url
+            continue
         via_proxy = _curl(tmp_path, "-w", "\n%{http_code}", url)
         assert via_proxy.stdout.rpartition("\n")[2] == "403", (url, via_proxy.stderr)
         direct = _curl(tmp_path, "-m", "5", "--noproxy", "*", url)

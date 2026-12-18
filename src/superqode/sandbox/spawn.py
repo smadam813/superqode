@@ -8,7 +8,7 @@ place. A repository test fails when a new spawn site bypasses it.
 Network: a confined spawn in a networked mode can reach only the egress
 allow-list proxy (:mod:`superqode.sandbox.egress_proxy`). The proxy is started
 on the first such spawn, and the wrapped argv itself sets ``HTTP_PROXY``,
-``HTTPS_PROXY`` and ``ALL_PROXY`` (upper and lower case) and clears
+``HTTPS_PROXY`` and ``ALL_PROXY`` (upper and lower case) and replaces
 ``NO_PROXY`` for the child, so callers of :func:`wrap_command` and
 :func:`sandboxed_argv`, which build their own environment, get it too.
 
@@ -28,6 +28,10 @@ Trusted-caller keywords, common to all helpers:
                     agent's vendor hosts). Never model-supplied.
 ``network_label``   name recorded with this spawn's refused destinations
                     (the agent id). Empty for ordinary commands.
+``loopback_ports``  ports on this machine's loopback the spawn may reach (a
+                    local model server the user picked). Never model-supplied.
+``publish``         a :class:`~superqode.sandbox.published_port.PublishedPort`:
+                    one server inside the spawn the host must reach.
 ``extra_writable``  extra writable directories (a peer agent's state dir).
 ``allow_read``      paths exempt from the credential deny-list (that agent's
                     own login file).
@@ -47,6 +51,7 @@ from typing import Any, Mapping, Sequence
 
 from .local_sandbox import SandboxPlan, build_sandboxed_argv
 from .policy import SandboxUnavailable
+from .published_port import PublishedPort
 
 _SHELL = "/bin/sh"
 
@@ -67,6 +72,8 @@ def plan_spawn(
     workspace: Path | str | None = None,
     allowed_hosts: Sequence[str] = (),
     network_label: str = "",
+    loopback_ports: Sequence[int] = (),
+    publish: PublishedPort | None = None,
 ) -> SandboxPlan:
     """Plan a spawn of *argv* in *cwd* under the isolation policy."""
     return build_sandboxed_argv(
@@ -79,6 +86,8 @@ def plan_spawn(
         workspace=Path(workspace) if workspace is not None else None,
         allowed_hosts=tuple(allowed_hosts),
         network_label=network_label,
+        loopback_ports=tuple(loopback_ports),
+        publish=publish,
     )
 
 
@@ -120,6 +129,28 @@ def spawn_env(
     return env
 
 
+def loader_safe(
+    argv: Sequence[str], env: Mapping[str, str] | None
+) -> tuple[list[str], dict[str, str] | None]:
+    """Keep *env*'s dynamic-loader settings away from the sandbox program.
+
+    ``LD_PRELOAD`` from an agent or a project would load code into ``bwrap``
+    itself, before it has confined anything. ``bwrap`` sets those variables
+    for the command instead. Values this process already runs with are the
+    user's own. ``sandbox-exec`` is a system binary and ignores ``DYLD_*``.
+    """
+    argv = list(argv)
+    if env is None or not argv or Path(argv[0]).name != "bwrap":
+        return argv, None if env is None else dict(env)
+    kept = dict(env)
+    moved: list[str] = []
+    for name, value in env.items():
+        if name.startswith("LD_") and os.environ.get(name) != value:
+            moved += ["--setenv", name, value]
+            del kept[name]
+    return [argv[0], *moved, *argv[1:]], kept
+
+
 def _split(options: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     plan = {
         key: options.pop(key)
@@ -131,6 +162,8 @@ def _split(options: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dic
             "workspace",
             "allowed_hosts",
             "network_label",
+            "loopback_ports",
+            "publish",
         )
         if key in options
     }
@@ -146,6 +179,14 @@ def _env(options: dict[str, Any], env_options: dict[str, Any]) -> dict[str, str]
     )
 
 
+def _launch(
+    plan: SandboxPlan, options: dict[str, Any], env_options: dict[str, Any]
+) -> tuple[list[str], dict[str, str] | None]:
+    """The argv and environment to start *plan* with."""
+    env = _env(options, env_options)
+    return loader_safe(plan.argv, env) if plan.applied else (plan.argv, env)
+
+
 async def sandboxed_exec(
     argv: Sequence[str], cwd: Path | str, **options: Any
 ) -> asyncio.subprocess.Process:
@@ -156,8 +197,8 @@ async def sandboxed_exec(
     """
     plan_options, env_options, rest = _split(dict(options))
     plan = plan_spawn(argv, cwd, **plan_options)
-    env = _env(rest, env_options)
-    return await asyncio.create_subprocess_exec(*plan.argv, cwd=str(cwd), env=env, **rest)
+    line, env = _launch(plan, rest, env_options)
+    return await asyncio.create_subprocess_exec(*line, cwd=str(cwd), env=env, **rest)
 
 
 async def sandboxed_shell(
@@ -171,9 +212,9 @@ async def sandboxed_shell(
     """
     plan_options, env_options, rest = _split(dict(options))
     plan = plan_spawn([_SHELL, "-c", command], cwd, **plan_options)
-    env = _env(rest, env_options)
+    line, env = _launch(plan, rest, env_options)
     if plan.applied or os.name != "nt":
-        return await asyncio.create_subprocess_exec(*plan.argv, cwd=str(cwd), env=env, **rest)
+        return await asyncio.create_subprocess_exec(*line, cwd=str(cwd), env=env, **rest)
     # Unconfined on Windows: there is no /bin/sh, use the platform shell.
     return await asyncio.create_subprocess_shell(command, cwd=str(cwd), env=env, **rest)
 
@@ -194,7 +235,8 @@ def sandboxed_popen(argv: Sequence[str] | str, cwd: Path | str, **options: Any) 
             )
     else:
         plan = plan_spawn(argv, cwd, **plan_options)
-    return subprocess.Popen(plan.argv, cwd=str(cwd), env=_env(rest, env_options), **rest)
+    line, env = _launch(plan, rest, env_options)
+    return subprocess.Popen(line, cwd=str(cwd), env=env, **rest)
 
 
 def sandboxed_run(
@@ -203,13 +245,22 @@ def sandboxed_run(
     """``subprocess.run`` under the isolation policy. A string is a shell line."""
     plan_options, env_options, rest = _split(dict(options))
     rest.pop("shell", None)
-    line = [_SHELL, "-c", argv] if isinstance(argv, str) else argv
-    plan = plan_spawn(line, cwd, **plan_options)
-    return subprocess.run(plan.argv, cwd=str(cwd), env=_env(rest, env_options), **rest)
+    if isinstance(argv, str):
+        plan = plan_spawn([_SHELL, "-c", argv], cwd, **plan_options)
+        if not plan.applied and os.name == "nt":
+            # Unconfined on Windows: there is no /bin/sh, use the platform shell.
+            return subprocess.run(
+                argv, shell=True, cwd=str(cwd), env=_env(rest, env_options), **rest
+            )
+    else:
+        plan = plan_spawn(argv, cwd, **plan_options)
+    line, env = _launch(plan, rest, env_options)
+    return subprocess.run(line, cwd=str(cwd), env=env, **rest)
 
 
 __all__ = [
     "SandboxUnavailable",
+    "loader_safe",
     "plan_spawn",
     "sandboxed_argv",
     "sandboxed_exec",

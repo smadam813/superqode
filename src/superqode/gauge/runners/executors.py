@@ -87,6 +87,7 @@ def _run_shell(
     cwd: Path,
     timeout_s: int,
     extra_env: dict[str, str] | None = None,
+    loopback_ports: tuple[int, ...] = (),
 ) -> tuple[int, str, str]:
     # Suite commands come from the project's verify.yaml: confine them to the
     # project and keep credentials out of their environment.
@@ -94,6 +95,7 @@ def _run_shell(
         command,
         cwd,
         extra_env=extra_env,
+        loopback_ports=loopback_ports,
         capture_output=True,
         text=True,
         timeout=timeout_s,
@@ -200,6 +202,7 @@ def run_api_checks(
     base_url: str,
     suite: ApiSuiteConfig,
     artifact_dir: Path,
+    loopback_ports: tuple[int, ...] = (),
 ) -> LayerResult:
     """Execute live HTTP API checks (zero mocks) and/or a custom API test command."""
     artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -301,6 +304,7 @@ def run_api_checks(
                     "BASE_URL": base_url,
                     "SUPERGAUGE_RESULT_PATH": str(root / suite.report_path),
                 },
+                loopback_ports=loopback_ports,
             )
         except SandboxUnavailable as exc:
             rc, out, err = None, "", str(exc)
@@ -346,7 +350,12 @@ def run_api_checks(
 
 
 def _run_reported_layer(
-    root: Path, base_url: str, suite: Any, artifact_dir: Path, layer: str
+    root: Path,
+    base_url: str,
+    suite: Any,
+    artifact_dir: Path,
+    layer: str,
+    loopback_ports: tuple[int, ...] = (),
 ) -> LayerResult:
     """Run a trusted local command and validate its newly written result document."""
     artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -375,7 +384,9 @@ def _run_reported_layer(
         details["scope"] = suite.scope
     blocked = ""
     try:
-        rc, out, err = _run_shell(suite.command, root, suite.timeout_s, extra_env=env)
+        rc, out, err = _run_shell(
+            suite.command, root, suite.timeout_s, extra_env=env, loopback_ports=loopback_ports
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         rc, out, err = 1, "", str(exc)
     except SandboxUnavailable as exc:
@@ -424,15 +435,23 @@ def _run_reported_layer(
 
 
 def run_contract_checks(
-    root: Path, base_url: str, suite: ContractSuiteConfig, artifact_dir: Path
+    root: Path,
+    base_url: str,
+    suite: ContractSuiteConfig,
+    artifact_dir: Path,
+    loopback_ports: tuple[int, ...] = (),
 ) -> LayerResult:
-    return _run_reported_layer(root, base_url, suite, artifact_dir, "contract")
+    return _run_reported_layer(root, base_url, suite, artifact_dir, "contract", loopback_ports)
 
 
 def run_browser_checks(
-    root: Path, base_url: str, suite: BrowserSuiteConfig, artifact_dir: Path
+    root: Path,
+    base_url: str,
+    suite: BrowserSuiteConfig,
+    artifact_dir: Path,
+    loopback_ports: tuple[int, ...] = (),
 ) -> LayerResult:
-    return _run_reported_layer(root, base_url, suite, artifact_dir, "browser")
+    return _run_reported_layer(root, base_url, suite, artifact_dir, "browser", loopback_ports)
 
 
 def run_mobile_checks(root: Path, suite: MobileSuiteConfig, artifact_dir: Path) -> LayerResult:
@@ -440,18 +459,30 @@ def run_mobile_checks(root: Path, suite: MobileSuiteConfig, artifact_dir: Path) 
 
 
 def run_accessibility_checks(
-    root: Path, base_url: str, suite: AccessibilitySuiteConfig, artifact_dir: Path
+    root: Path,
+    base_url: str,
+    suite: AccessibilitySuiteConfig,
+    artifact_dir: Path,
+    loopback_ports: tuple[int, ...] = (),
 ) -> LayerResult:
-    return _run_reported_layer(root, base_url, suite, artifact_dir, "accessibility")
+    return _run_reported_layer(root, base_url, suite, artifact_dir, "accessibility", loopback_ports)
 
 
 def run_performance_checks(
-    root: Path, base_url: str, suite: PerformanceSuiteConfig, artifact_dir: Path
+    root: Path,
+    base_url: str,
+    suite: PerformanceSuiteConfig,
+    artifact_dir: Path,
+    loopback_ports: tuple[int, ...] = (),
 ) -> LayerResult:
-    return _run_reported_layer(root, base_url, suite, artifact_dir, "performance")
+    return _run_reported_layer(root, base_url, suite, artifact_dir, "performance", loopback_ports)
 
 
 def run_security_checks(
-    root: Path, base_url: str, suite: SecuritySuiteConfig, artifact_dir: Path
+    root: Path,
+    base_url: str,
+    suite: SecuritySuiteConfig,
+    artifact_dir: Path,
+    loopback_ports: tuple[int, ...] = (),
 ) -> LayerResult:
-    return _run_reported_layer(root, base_url, suite, artifact_dir, "security")
+    return _run_reported_layer(root, base_url, suite, artifact_dir, "security", loopback_ports)

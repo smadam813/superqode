@@ -82,6 +82,9 @@ class AgentProfile:
     #: Egress allow-list entries this agent needs: its vendor's API and
     #: sign-in hosts. An entry covers the host and its subdomains.
     hosts: tuple[str, ...] = ()
+    #: The agent wraps its own commands in Seatbelt on macOS, which refuses a
+    #: second profile inside the one SuperQode starts the agent in.
+    own_seatbelt: bool = False
 
 
 # Identities, short names and commands come from ``agents/data/*.toml``. Key
@@ -97,7 +100,9 @@ AGENT_PROFILES: tuple[AgentProfile, ...] = (
         state_paths=(".claude", ".claude.json"),
         env=("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"),
         keychain=True,
-        hosts=("api.anthropic.com", "claude.ai", "console.anthropic.com"),
+        # platform.claude.com refreshes the token of every sign-in;
+        # console.anthropic.com is its name in older releases.
+        hosts=("api.anthropic.com", "claude.ai", "platform.claude.com", "console.anthropic.com"),
     ),
     AgentProfile(
         "codex",
@@ -107,6 +112,7 @@ AGENT_PROFILES: tuple[AgentProfile, ...] = (
         state_paths=(".codex",),
         env=("OPENAI_API_KEY", "CODEX_API_KEY"),
         hosts=("api.openai.com", "chatgpt.com", "auth.openai.com"),
+        own_seatbelt=True,
     ),
     AgentProfile(
         "gemini",
@@ -139,7 +145,9 @@ AGENT_PROFILES: tuple[AgentProfile, ...] = (
         state_paths=(".copilot",),
         env=("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"),
         keychain=True,
-        hosts=("api.githubcopilot.com", "api.github.com", "github.com"),
+        # Each plan has its own API host below githubcopilot.com
+        # (api.individual, api.business, api.enterprise).
+        hosts=("githubcopilot.com", "api.github.com", "github.com"),
     ),
     AgentProfile(
         "opencode",
@@ -207,6 +215,8 @@ class AgentAllowance:
     #: inside the workspace). ``agent_id`` is then only a display name and no
     #: allowance, bundled or user-configured, was applied.
     trusted: bool = True
+    #: See :attr:`AgentProfile.own_seatbelt`.
+    own_seatbelt: bool = False
 
     def config_hint(self) -> str:
         """How the user widens this agent's allowances."""
@@ -549,6 +559,22 @@ def allowance_for(
         env=tuple(dict.fromkeys(env)),
         hosts=tuple(dict.fromkeys(hosts)),
         trusted=trusted,
+        own_seatbelt=profile is not None and profile.own_seatbelt,
+    )
+
+
+def nested_sandbox_notice(allowance: AgentAllowance, cwd: Path | str) -> str:
+    """What to tell the user when this agent's own sandbox cannot start, or ""."""
+    if not allowance.own_seatbelt or platform.system() != "Darwin":
+        return ""
+    if not _policy.resolve_policy(cwd).confined:
+        return ""
+    agent = allowance.agent_id
+    return (
+        f"[sandbox] '{agent}' puts its own macOS sandbox around each command, and macOS does "
+        "not allow that inside the one SuperQode runs it in. If its commands fail with "
+        "'sandbox_apply: Operation not permitted', turn off the agent's own sandbox for this "
+        "connection; SuperQode's still applies. See Peer agents in the safety documentation."
     )
 
 
@@ -573,6 +599,7 @@ __all__ = [
     "allowance_for",
     "command_agent_id",
     "confined_agent_env",
+    "nested_sandbox_notice",
     "resolve_profile",
     "trusted_program",
 ]

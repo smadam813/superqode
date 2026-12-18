@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -245,6 +246,10 @@ class LSPClient:
             self._parent_pid_hidden = (
                 plan_spawn(cmd, self.project_root, allow_network=False).backend == "bwrap"
             )
+            # The sandbox program starts even when the server is not installed, so
+            # look first. Otherwise the caller waits for a reply that never comes.
+            if shutil.which(cmd[0]) is None:
+                return False
             process = sandboxed_popen(
                 cmd,
                 self.project_root,

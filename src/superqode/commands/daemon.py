@@ -31,6 +31,8 @@ _DOTENV_BLOCKED_PREFIXES = (
     "PYTHON",
     "GIT_",
     "BASH_FUNC_",
+    # Where host-side git and other tools look for the user's configuration.
+    "XDG_",
 )
 _DOTENV_BLOCKED_NAMES = frozenset(
     {
@@ -44,6 +46,10 @@ _DOTENV_BLOCKED_NAMES = frozenset(
         "SUPERQODE_ALLOW_EXTERNAL_SEARCH",
         "PATH",
         "HOME",
+        # Temporary directories are writable to sandboxed work, wherever they are.
+        "TMPDIR",
+        "TEMP",
+        "TMP",
         "SHELL",
         "ENV",
         "BASH_ENV",

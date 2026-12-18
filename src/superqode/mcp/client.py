@@ -30,7 +30,7 @@ from superqode.mcp.config import (
     resolve_mcp_config,
 )
 from superqode.sandbox.policy import SandboxUnavailable
-from superqode.sandbox.spawn import wrap_command
+from superqode.sandbox.spawn import loader_safe, wrap_command
 from superqode.mcp.types import (
     MCPTool,
     MCPResource,
@@ -246,10 +246,11 @@ class MCPClientManager:
         # The SDK merges this into its own short list of inherited variables
         # (PATH, HOME, ...), so a server sees that list plus exactly what its
         # config declares, and nothing else from the parent environment.
+        line, env = loader_safe([command, *args], config.env or None)
         return {
-            "command": command,
-            "args": args,
-            "env": dict(config.env) if config.env else None,
+            "command": line[0],
+            "args": line[1:],
+            "env": env or None,
             "cwd": config.cwd,
         }
 

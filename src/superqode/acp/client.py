@@ -14,7 +14,7 @@ import json
 import os
 import signal
 from pathlib import Path
-from typing import Any, Callable, Awaitable, Optional, Dict, List, Protocol
+from typing import Any, Callable, Awaitable, Optional, Dict, List, Protocol, Tuple
 from dataclasses import dataclass, field
 from time import monotonic
 
@@ -217,6 +217,9 @@ class ACPClient(ACPv2ClientMixin):
     # (Prime Agent's ``RLM_MAX_DEPTH``). Never applied to SuperQode's own env.
     extra_env: Optional[Dict[str, str]] = None
     additional_directories: List[str] = field(default_factory=list)
+    # Ports on this machine's loopback the agent may reach: the local model
+    # server the user picked for it. Set by SuperQode, never from agent data.
+    loopback_ports: Tuple[int, ...] = field(default=(), kw_only=True)
 
     # Callbacks for handling agent events
     on_message: Optional[Callable[[str], Awaitable[None]]] = None
@@ -396,7 +399,7 @@ class ACPClient(ACPv2ClientMixin):
             # It keeps its own login, state directory and key variables; other
             # agents' logins and unrelated secrets stay out of reach.
             from superqode.sandbox import spawn as sandbox_spawn
-            from superqode.sandbox.agent_profiles import confined_agent_env
+            from superqode.sandbox.agent_profiles import confined_agent_env, nested_sandbox_notice
 
             allowance = self._sandbox_allowance()
             self.sandbox_agent_id = allowance.agent_id
@@ -442,6 +445,7 @@ class ACPClient(ACPv2ClientMixin):
                 allow_network=True,
                 allowed_hosts=allowance.hosts,
                 network_label=allowance.agent_id if allowance.trusted else "",
+                loopback_ports=self._sandbox_loopback_ports(),
                 limit=10 * 1024 * 1024,  # 10MB buffer
                 start_new_session=self.own_process_group,
             )
@@ -463,6 +467,9 @@ class ACPClient(ACPv2ClientMixin):
             if not await self._restore_or_create_session():
                 return False
 
+            notice = nested_sandbox_notice(allowance, self.project_root)
+            if notice and self.on_thinking:
+                await self.on_thinking(notice)
             return True
 
         except V1FallbackRequired as exc:
@@ -512,6 +519,10 @@ class ACPClient(ACPv2ClientMixin):
             cwd=self.project_root,
             trusted_agent_id=trusted,
         )
+
+    def _sandbox_loopback_ports(self) -> Tuple[int, ...]:
+        """Loopback ports this launch may reach; a subclass adds its own bridge."""
+        return tuple(self.loopback_ports)
 
     def _sandbox_startup_hint(self) -> str:
         """Say what the sandbox withheld, so a failed sign-in is explainable."""
@@ -1957,7 +1968,9 @@ class ACPClient(ACPv2ClientMixin):
             self._files_modified.append(path)
 
         # Host-side writes obey the same boundary as the sandboxed agent.
-        write_path = confine_write(path, self.project_root)
+        write_path = confine_write(
+            path, self.project_root, extra_writable=self._granted_directories()
+        )
         write_path.parent.mkdir(parents=True, exist_ok=True)
         write_path.write_text(content, encoding="utf-8")
         return {}
@@ -2226,8 +2239,10 @@ class ACPClient(ACPv2ClientMixin):
                 stdin=asyncio.subprocess.PIPE,
                 env=None if env is None else child_env(env),
                 filter_env=False,
-                # The whole workspace stays writable from a subdirectory.
-                extra_writable=self._granted_directories(workspace=True),
+                # The project's policy and writable root, whatever directory
+                # inside it the agent chose to start in.
+                workspace=self.project_root,
+                extra_writable=self._granted_directories(),
             )
 
             self._terminals[terminal_id] = {
@@ -2246,15 +2261,14 @@ class ACPClient(ACPv2ClientMixin):
         except Exception as e:
             raise Exception(f"Failed to create terminal: {e}")
 
-    def _granted_directories(self, *, workspace: bool = False) -> tuple:
+    def _granted_directories(self) -> tuple:
         """Directories the user opened for this connection, when writes are allowed.
 
         Empty in ``read-only`` mode, so these never loosen it.
         """
         if resolve_policy(self.project_root).mode != MODE_WORKSPACE_WRITE:
             return ()
-        extra = tuple(Path(d).expanduser() for d in self.additional_directories)
-        return (self.project_root, *extra) if workspace else extra
+        return tuple(Path(d).expanduser() for d in self.additional_directories)
 
     def _terminal_cwd(self, cwd: Optional[str]) -> Path:
         """The directory an agent terminal runs in: always inside the workspace.

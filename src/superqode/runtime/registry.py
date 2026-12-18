@@ -168,6 +168,21 @@ def is_vendor_cli_runtime(name: str | None) -> bool:
     return bool(resolved) and _vendor_cli_spec(resolved) is not None
 
 
+# Runtimes whose model calls SuperQode's own tools, so their commands go through
+# the local OS sandbox. Every other bundled runtime brings its own tools and
+# controls, and SuperQode does not confine it.
+_NATIVE_TOOL_RUNTIMES = frozenset({"builtin", "adk", "openai-agents", "pydanticai"})
+
+
+def runs_superqode_tools(name: str | None) -> bool:
+    """True when runtime *name* runs commands through SuperQode's own tools.
+
+    A name that is not bundled counts as one that does.
+    """
+    resolved = (name or _DEFAULT).strip().lower()
+    return resolved in _NATIVE_TOOL_RUNTIMES or resolved not in _FACTORIES
+
+
 def _vendor_cli_factory(vendor: str) -> Callable[..., AgentRuntime]:
     """Build a subscription runtime that drives one vendor's own CLI."""
 

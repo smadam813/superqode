@@ -24,7 +24,13 @@ from html.parser import HTMLParser
 import re
 
 from superqode.sandbox.guarded_http import EgressDenied, guarded_urlopen
-from superqode.sandbox.policy import SandboxViolation, confine_write
+from superqode.sandbox.policy import (
+    IsolationPolicy,
+    SandboxViolation,
+    confine_write,
+    resolve_policy,
+)
+from superqode.sandbox.safe_write import confined_output
 
 from .base import Tool, ToolResult, ToolContext
 
@@ -138,14 +144,14 @@ class FetchTool(Tool):
             )
 
         try:
+            # Resolved here: the executor thread does not see the governance bundle.
+            policy = resolve_policy(ctx.working_directory)
             # Run fetch in executor to not block
             loop = asyncio.get_event_loop()
             result = await asyncio.wait_for(
                 loop.run_in_executor(
                     None,
-                    lambda: self._sync_fetch(
-                        url, headers, timeout, max_size, cwd=ctx.working_directory
-                    ),
+                    lambda: self._sync_fetch(url, headers, timeout, max_size, policy=policy),
                 ),
                 timeout=timeout + 5,  # Extra buffer for executor
             )
@@ -183,7 +189,7 @@ class FetchTool(Tool):
         headers: Dict[str, str],
         timeout: int,
         max_size: int,
-        cwd: Optional[Path] = None,
+        policy: Optional[IsolationPolicy] = None,
     ) -> Dict[str, Any]:
         """Synchronous fetch implementation."""
         try:
@@ -203,7 +209,7 @@ class FetchTool(Tool):
             # Create SSL context
             ctx = ssl.create_default_context()
 
-            with guarded_urlopen(req, timeout=timeout, context=ctx, cwd=cwd) as response:
+            with guarded_urlopen(req, timeout=timeout, context=ctx, policy=policy) as response:
                 content_type = response.headers.get("Content-Type", "")
 
                 # Read with size limit
@@ -344,11 +350,14 @@ class DownloadTool(Tool):
             return ToolResult(success=False, output="", error=str(e))
 
         try:
+            policy = resolve_policy(ctx.working_directory)
             loop = asyncio.get_event_loop()
             result = await asyncio.wait_for(
                 loop.run_in_executor(
                     None,
-                    lambda: self._sync_download(url, file_path, timeout, cwd=ctx.working_directory),
+                    lambda: self._sync_download(
+                        url, file_path, timeout, policy, ctx.working_directory
+                    ),
                 ),
                 timeout=timeout + 5,
             )
@@ -370,7 +379,7 @@ class DownloadTool(Tool):
             return ToolResult(success=False, output="", error=f"Download error: {str(e)}")
 
     def _sync_download(
-        self, url: str, file_path: Path, timeout: int, cwd: Optional[Path] = None
+        self, url: str, file_path: Path, timeout: int, policy: IsolationPolicy, cwd: Path
     ) -> Dict[str, Any]:
         """Synchronous download implementation."""
         try:
@@ -379,9 +388,8 @@ class DownloadTool(Tool):
 
             ctx = ssl.create_default_context()
 
-            with guarded_urlopen(req, timeout=timeout, context=ctx, cwd=cwd) as response:
-                file_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(file_path, "wb") as f:
+            with guarded_urlopen(req, timeout=timeout, context=ctx, policy=policy) as response:
+                with confined_output(file_path, cwd) as f:
                     total = 0
                     while True:
                         chunk = response.read(8192)
@@ -390,7 +398,7 @@ class DownloadTool(Tool):
 
                         total += len(chunk)
                         if total > self.MAX_SIZE:
-                            return {"error": f"File exceeds maximum size of {self.MAX_SIZE} bytes"}
+                            raise ValueError(f"File exceeds maximum size of {self.MAX_SIZE} bytes")
 
                         f.write(chunk)
 

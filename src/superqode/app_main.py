@@ -751,15 +751,13 @@ class SuperQodeApp(
     def _notify_sandbox_state(self) -> None:
         """Say once at startup when agent commands are refused or unconfined."""
         try:
-            from superqode.sandbox.local_sandbox import UNAVAILABLE_HELP, sandbox_status
+            from superqode.sandbox.local_sandbox import sandbox_status
 
             status = sandbox_status()
         except Exception:
             return
         if status["blocked"]:
-            self.notify(
-                UNAVAILABLE_HELP, title="Sandbox unavailable", severity="error", markup=False
-            )
+            self.notify(status["help"], title="Sandbox unavailable", severity="error", markup=False)
         elif not status["active"]:
             self.notify(
                 f"Sandbox is off ({status['mode']}): agent commands run without isolation. "

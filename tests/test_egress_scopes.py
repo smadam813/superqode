@@ -220,7 +220,8 @@ def test_bwrap_hides_every_socket_then_binds_only_its_own(monkeypatch, proxy):
         ["true"], cwd, allow_network=True, allowed_hosts=("vendor.test",), network_label="agent-x"
     )
     plain = ls.build_sandboxed_argv(["true"], cwd)
-    directory = proxy.socket_dir
+    directory = egress_proxy.prepare_socket_root()  # shared by every session
+    assert proxy.socket_dir.startswith(directory + os.sep)
     sockets = {scope.label: scope.unix_path for scope in proxy.scopes()}
     assert set(sockets) == {"", "agent-x"} and all(sockets.values())
     for plan, own, foreign in (
@@ -265,11 +266,14 @@ def test_read_only_is_offline_except_for_a_peer_agent(monkeypatch, proxy):
 
 def test_bundled_agents_name_their_vendor_hosts():
     hosts = {profile.agent_id: set(profile.hosts) for profile in agent_profiles.AGENT_PROFILES}
-    assert {"api.anthropic.com", "claude.ai", "console.anthropic.com"} <= hosts["claude"]
+    # platform.claude.com refreshes every sign-in's token.
+    assert {"api.anthropic.com", "claude.ai", "platform.claude.com"} <= hosts["claude"]
     assert {"api.openai.com", "chatgpt.com", "auth.openai.com"} <= hosts["codex"]
     assert {"generativelanguage.googleapis.com", "oauth2.googleapis.com"} <= hosts["gemini"]
     assert hosts["grok"] == {"api.x.ai"}
-    assert {"api.githubcopilot.com", "api.github.com", "github.com"} <= hosts["copilot"]
+    assert {"api.github.com", "github.com"} <= hosts["copilot"]
+    for plan in ("api", "api.individual", "api.business", "api.enterprise"):
+        assert egress_proxy.host_matches(f"{plan}.githubcopilot.com", 443, hosts["copilot"])
     for names in hosts.values():
         for name in names:
             assert egress_proxy.entry_is_valid(name) and "*" not in name
@@ -396,8 +400,9 @@ def test_only_the_agent_spawn_reaches_its_vendor_host(tmp_path, proxy):
     )
     assert stolen.returncode != 0 and "upstream-ok" not in stolen.stdout
     # The agent keeps the ordinary refusals.
-    for url in ("http://other.test/", "http://169.254.169.254/", "http://127.0.0.1:1/"):
+    for url in ("http://other.test/", "http://169.254.169.254/"):
         assert _curl(tmp_path, "-w", "\n%{http_code}", url, **agent).stdout.endswith("\n403")
+    assert _curl(tmp_path, "-f", "http://127.0.0.1:1/", **agent).returncode != 0
 
 
 @pytest.mark.skipif(BACKEND != "bwrap", reason="Unix-socket scopes are the Bubblewrap path")

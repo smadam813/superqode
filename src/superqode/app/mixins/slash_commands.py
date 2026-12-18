@@ -1586,7 +1586,7 @@ class SlashCommandMixin:
         ``:sandbox allow <host>`` adds a host to the egress allow-list for this
         session. It applies to the next command; nothing restarts.
         """
-        from superqode.sandbox.local_sandbox import UNAVAILABLE_HELP, sandbox_status
+        from superqode.sandbox.local_sandbox import sandbox_status
         from superqode.sandbox.policy import (
             MODE_DANGER,
             MODE_OFF,
@@ -1616,7 +1616,7 @@ class SlashCommandMixin:
             elif status["blocked"]:
                 log.add_error(
                     f"Sandbox mode set to '{requested}', but agent commands are refused. "
-                    + UNAVAILABLE_HELP
+                    + status["help"]
                 )
             elif not status["active"]:
                 log.add_error(
@@ -1633,7 +1633,7 @@ class SlashCommandMixin:
         status = sandbox_status()
         mode = MODE_DANGER if status["mode"] == MODE_OFF else status["mode"]
         if status["blocked"]:
-            state, state_style = "refused: no OS sandbox on this host", THEME["error"]
+            state, state_style = "refused", THEME["error"]
         elif status["active"]:
             state, state_style = "confined", THEME["success"]
         else:
@@ -1645,7 +1645,7 @@ class SlashCommandMixin:
         t.append(f"  Backend:   {status['backend']}\n", style=THEME["text"])
         t.append(f"  Commands:  {state}\n", style=state_style)
         if status["blocked"]:
-            t.append(f"  {UNAVAILABLE_HELP}\n", style=THEME["error"])
+            t.append(f"  {status['help']}\n", style=THEME["error"])
         elif not status["active"]:
             t.append(
                 "  Agent commands have your full user access to files, credentials and "

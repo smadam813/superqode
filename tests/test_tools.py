@@ -184,7 +184,7 @@ class TestWebTools:
         tool = WebFetchTool()
         calls = []
 
-        def fake_fetch(url, timeout=None, max_size=None):
+        def fake_fetch(url, timeout=None, max_size=None, headers=None, policy=None):
             calls.append((url, timeout, max_size))
             return {
                 "content": "x" * 30_000,

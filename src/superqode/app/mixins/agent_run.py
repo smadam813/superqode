@@ -2186,6 +2186,7 @@ class AgentRunMixin:
         ):
             command = selected_agent.get("run_command", {}).get("*", "") or command
         acp_extra_env = self._merge_acp_session_extra_env(agent_type, acp_extra_env)
+        loopback_ports = self._acp_session_loopback_ports(agent_type)
 
         mode_label = {"auto": "🟢 AUTO", "ask": "🟡 ASK", "deny": "🔴 DENY"}.get(
             self.approval_mode, "🟡 ASK"
@@ -2820,6 +2821,7 @@ class AgentRunMixin:
                 command,
                 model_id or "",
                 tuple(sorted((acp_extra_env or {}).items())),
+                loopback_ports,
                 selected_policy,
             )
             ui_terminals = getattr(self, "_acp_ui_terminals", None)
@@ -2885,6 +2887,7 @@ class AgentRunMixin:
                     model=model_id,
                     protocol_policy=selected_policy,
                     extra_env=acp_extra_env or None,
+                    loopback_ports=loopback_ports,
                     startup_timeout=float(os.getenv("SUPERQODE_ACP_STARTUP_TIMEOUT", "15")),
                     request_timeout=float(os.getenv("SUPERQODE_ACP_REQUEST_TIMEOUT", "12")),
                     prompt_timeout=float(os.getenv("SUPERQODE_ACP_PROMPT_TIMEOUT", "600")),

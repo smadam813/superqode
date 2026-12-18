@@ -68,15 +68,27 @@ even when they sit inside a writable root or you list a parent under
 | `~/.superqode.yaml`, `~/.superqode/superqode.yaml` | Your SuperQode configuration. It can select `danger-full-access` and widen the sandbox. |
 | `~/.superqode/mcp.json` | Your MCP server list. It names commands SuperQode starts. |
 | `~/.superqode/agents` | Your agent definitions. They name commands SuperQode starts. |
+| `~/.config/superqode` | The second place SuperQode reads your MCP servers, skills and instructions from. |
+
+When your home directory itself is writable to a command (you started SuperQode
+there, or `sandbox.allow_write` covers it), SuperQode first creates the missing
+parent directories. On Linux it also creates the missing files, with `{}` as
+their content, because Bubblewrap can only protect a file that exists. On Linux
+a protected path that is a symbolic link has its target protected, not the link.
 
 ### Mode selection order
 
-The first source that names a valid mode wins:
+The first source that names a mode wins:
 
 1. `--sandbox <mode>` on the command line, or `:sandbox <mode>` in the TUI. This choice lasts for the session and is passed to child `superqode` processes through `SUPERQODE_SANDBOX`.
 2. The `SUPERQODE_SANDBOX` environment variable.
 3. `sandbox:` in `~/.superqode.yaml`.
 4. The default, `workspace-write`.
+
+A value that is not a mode, such as `readonly`, is an error. SuperQode names the
+value and where it came from, and refuses commands and file writes until you
+correct it. This applies to the project's `superqode.yaml` and the governance
+bundle too.
 
 `--sandbox` also accepts execution capability profiles such as `no-shell` or
 `docker`. A capability profile does not change the OS sandbox mode. See
@@ -187,14 +199,18 @@ The same allow-list applies in three places:
 
 Connections to this machine:
 
-- **macOS.** A sandboxed command can listen on a local port, so a development server can start. It cannot connect to a local port, including one it opened itself, because Seatbelt cannot tell the command's own server from yours. Set `sandbox.network.allow_local: true` in `~/.superqode.yaml` to allow connections to every local port. That also exposes local services that need no login, such as a database or a model server. A server the command binds to `0.0.0.0` is reachable from other machines, as it would be without the sandbox.
+- **macOS.** A sandboxed command can listen on a local port, so a development server can start. It cannot connect to a local port, including one it opened itself, because Seatbelt cannot tell the command's own server from yours. Set `sandbox.network.allow_local: true` in `~/.superqode.yaml` to allow connections to every local port. That also exposes local services that need no login, such as a database or a model server, and the proxy ports of peer agents running at the time, which allow their vendors' hosts. A server the command binds to `0.0.0.0` is reachable from other machines, as it would be without the sandbox.
 - **Linux.** Each command has a private network namespace with its own loopback. A command can use servers it starts itself. It cannot reach servers on the host, and `allow_local` does not change that. A server it starts is not reachable from outside the sandbox.
+- **A local model you pick for a peer agent** (both systems). SuperQode opens that one port to that agent. This covers the `:connect` rows that let you choose a local model and the desktop app's local harnesses. A local endpoint that only the agent's own configuration names is not opened.
+- **Live app verification** (both systems). The app that `verify.yaml` starts is reachable on its loopback port from the host's checks and from the suite commands. A port that another program already uses is not opened to them. If `verify.yaml` has no `start_command`, suite commands cannot reach a server you started yourself, except on macOS with `allow_local: true`.
 
 Limits:
 
 - Only HTTP and HTTPS pass. Git over SSH, raw TCP and UDP sockets and the command's own DNS lookups are blocked. Use `https://` remotes.
-- A tool must honor `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, which SuperQode sets for the command (`NO_PROXY` is cleared). `curl`, `git`, `pip`, `uv`, `npm`, `cargo` and `go` do. A tool that ignores them cannot connect.
+- A tool must honor `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, which SuperQode sets for the command. Your own `NO_PROXY` is not passed on. `curl`, `git`, `pip`, `uv`, `npm`, `cargo` and `go` do. A tool that ignores them cannot connect.
+- If SuperQode itself runs behind an HTTP proxy (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` or the macOS system setting), allowed requests go on to that proxy, and `NO_PROXY` hosts are reached directly. The allow-list is checked first. SOCKS proxies are not supported.
 - Unix-domain sockets are blocked on macOS, which includes the Docker socket.
+- On Linux, Unix-domain sockets are not blocked as a class. SuperQode hides the ones known to act outside the sandbox: Docker, Podman, containerd, CRI-O, libvirt, Colima, Lima, OrbStack and Rancher Desktop, the session and system D-Bus, the systemd manager, snapd, tmux, screen and zellij, everything in `/run/user/<uid>`, and any socket named by `DOCKER_HOST`, `CONTAINER_HOST` or `DBUS_SESSION_BUS_ADDRESS`. Another service that listens on a socket your user can open stays reachable. An agent that keeps its login in the desktop keyring needs `sandbox.acp.<id>.allow_read` with the exact path `/run/user/<uid>`, which also gives it the session bus. A broader entry, such as your home directory or `/run`, does not bring any of these sockets back.
 - The proxy sees host names and ports, not HTTPS content. Allowing a host allows uploads to it. The default list includes hosts that accept uploads, such as `github.com` and `huggingface.co`, so the allow-list narrows where data can go and does not prevent every leak.
 - `web_fetch` through a cloud extraction provider sends the URL to that provider and is not checked against the allow-list.
 
@@ -237,13 +253,15 @@ file tools cannot:
 - write the repository's `config` or `config.worktree`, or anything under `hooks`
 - write the same files for submodules under `.git/modules`
 - write the `commondir` and `gitdir` pointer files in the Git directory
-- move, delete or replace the `.git` directory
+- write the `commondir`, `gitdir` and `config.worktree` files of linked worktrees that already exist
+- move, delete or replace the `.git` directory, or the Git directory of a submodule or linked worktree inside it
 - create a `.git` in the workspace root when the workspace has none
 
 What this means in practice:
 
 - **`git config` for repository settings fails.** So do `git remote add`, `git remote set-url`, `git branch --set-upstream-to` and the upstream part of `git push -u`, because each writes `.git/config`. Run these yourself.
 - **`git init` in the workspace root fails.** Run `git init` yourself before you start the session. `git init` in a subdirectory works.
+- **`git worktree remove`, `move` and `repair` fail** for a worktree that existed when the command started, including one an earlier command made. `git worktree add` to a path inside the workspace works. Run the others yourself.
 - **Installing hooks fails.** `pre-commit install`, `husky` and similar tools write under `.git/hooks`. Run them yourself.
 - **Git over SSH fails.** Use an HTTPS remote, or run the fetch or push yourself. HTTPS pushes that depend on the macOS keychain, `~/.git-credentials`, `~/.netrc` or the `gh` login also fail, because those are on the deny-list.
 - **`git config --global` fails.** `~/.gitconfig` is outside the writable roots.
@@ -278,6 +296,10 @@ refusal message tells you how to proceed:
 - **Linux:** install Bubblewrap (`bwrap`) and enable unprivileged user namespaces. SuperQode checks once per process that `bwrap` can create a sandbox. A `bwrap` binary that is installed but cannot create one counts as no backend. This is the usual result inside a container, or on a distribution that restricts unprivileged user namespaces.
 - **macOS:** `sandbox-exec` is built in.
 - **Windows:** there is no backend. Run SuperQode inside WSL, or choose `danger-full-access` explicitly.
+
+Headless runs check this before the first model call. The check is skipped for
+vendor runtimes such as `--runtime codex-cli`, which run their own commands
+under their own controls.
 
 To run without isolation, select it yourself with `--sandbox danger-full-access`,
 `:sandbox danger-full-access` or `SUPERQODE_SANDBOX=danger-full-access`.
@@ -372,7 +394,7 @@ A peer coding agent that SuperQode starts through its ACP client runs inside
 the same sandbox, with four allowances of its own and nothing else:
 
 - its own login path is exempt from the credential deny-list
-- its own state directory is writable
+- its own state directory is writable, in `read-only` too
 - its own key variables survive the environment filter
 - its vendor's API and sign-in hosts are added to the [egress allow-list](#network), for that agent's process only
 
@@ -404,11 +426,11 @@ Hosts added for each agent, each with its subdomains:
 
 | Agent id | Hosts |
 | --- | --- |
-| `claude` | `api.anthropic.com`, `claude.ai`, `console.anthropic.com` |
+| `claude` | `api.anthropic.com`, `claude.ai`, `platform.claude.com`, `console.anthropic.com` |
 | `codex` | `api.openai.com`, `chatgpt.com`, `auth.openai.com` |
 | `gemini` | `generativelanguage.googleapis.com`, `cloudcode-pa.googleapis.com`, `oauth2.googleapis.com`, `accounts.google.com` |
 | `grok` | `api.x.ai` |
-| `copilot` | `api.githubcopilot.com`, `api.github.com`, `github.com` |
+| `copilot` | `githubcopilot.com`, `api.github.com`, `github.com` |
 | `opencode`, `qwen`, `cursor`, `droid`, `pydantic-coder` | none built in. Add the hosts your provider uses under `sandbox.acp.<id>.hosts` |
 
 These lists cover the model API and sign-in. An agent that also contacts a
@@ -453,6 +475,14 @@ Paths must be absolute or start with `~`. `allow_read` lifts a deny-list entry
 only when it names that entry exactly, for example `~/.config/gh` and not a
 file inside it. On Linux a state directory must exist before the agent starts:
 create it, or sign in to the agent once outside SuperQode.
+
+**Codex on macOS.** Codex puts its own `sandbox-exec` around each command it
+runs. macOS does not allow that inside the sandbox SuperQode starts the agent
+in, so those commands can fail with `sandbox_apply: Operation not permitted`.
+SuperQode says so when you connect. Turn off Codex's own sandbox for that
+connection, for example with `sandbox_mode = "danger-full-access"` in its
+configuration; SuperQode's sandbox still applies to it. That setting also
+applies when you run Codex outside SuperQode, where nothing else confines it.
 
 ### Container mode (experimental)
 
@@ -513,7 +543,7 @@ whether commands are confined and recently blocked hosts, and
 - **`~/.npmrc` is readable.** npm fails without it, and it often holds a registry token. Add it under `sandbox.deny_read` if yours does.
 - **Secrets inside the workspace.** A `.env` file or any other secret in the project is readable. The deny-list covers well-known credential stores under your home directory. It does not find every secret on disk. Add private paths under `sandbox.deny_read`.
 - **Secrets in environment variables whose names do not match the filter.** See [Shell environment](#shell-environment).
-- **The Linux Secret Service.** The keyring files under `~/.local/share/keyrings` are denied. The D-Bus session bus is not blocked, so an unlocked GNOME Keyring or KWallet may still answer a sandboxed command.
+- **Other local services.** Sockets of services that run commands on request are blocked: tmux, screen, zellij, Docker, Podman, containerd, Colima, Lima, OrbStack and Rancher Desktop at their usual paths or the path in `TMUX`, `DOCKER_HOST` and similar variables, and on Linux the systemd and D-Bus sockets. On macOS every other Unix socket is blocked too, and local TCP ports are blocked unless you set `allow_local`. On Linux any other Unix socket you can open is reachable, and so are abstract sockets. A service that starts while a command is already running on Linux is not blocked for that command. See [Network](#network) for the full list.
 - **Git metadata on Linux, and nested repositories on every platform.** See [Git](#git).
 - **Installers and commands you trigger.** `superqode agents install`, runtime setup steps and anything you type yourself, including `!` commands in the TUI, run with your full user access.
 - **Remote harnesses and remote MCP servers.** They run under the remote server's controls.
@@ -541,6 +571,8 @@ sandboxed work replace programs you run later.
 | Signed commits fail | `~/.gnupg` and `~/.ssh` are denied | Commit yourself, or use `--sandbox danger-full-access` for that session |
 | `aws`, `gcloud`, `kubectl` or `gh` reports that it is not logged in | Their login files are on the deny-list and their token variables are filtered | Run the step yourself, pass one named variable with `SUPERQODE_SHELL_ENV_ALLOW`, or use `--sandbox danger-full-access` for that session |
 | `security` or a keychain-backed login fails on macOS | Keychain services are blocked | Run the step yourself |
+| `docker`, `podman` or `tmux` cannot connect | Their sockets are blocked, because the service would run the command outside the sandbox | Run the step yourself, or use `--sandbox danger-full-access` for that session |
+| "Unknown sandbox mode" and nothing runs | `SUPERQODE_SANDBOX` or a `sandbox.mode` entry is misspelt | Use `workspace-write`, `read-only` or `danger-full-access` |
 | `open` or `launchctl` fails on macOS | Sandboxed commands cannot start other applications or launchd jobs | Run it yourself |
 | A language server cannot download a toolchain or dependencies | Language servers run without network access | Run the download yourself once, then restart the session |
 | `curl`, a script or an installer reports `CONNECT tunnel failed, response 403`, or an HTTP 403 that names a host | The host is not on the egress allow-list | `:sandbox allow <host>`, or add it to `sandbox.network.allow` in `~/.superqode.yaml`. The next command can reach it |
@@ -549,7 +581,6 @@ sandboxed work replace programs you run later.
 | `Could not resolve host` from a tool | The tool ignored the proxy variables and tried to connect directly. Sandboxed commands cannot do DNS lookups | Pass the tool its proxy option with the value of `$HTTPS_PROXY`, or run the step yourself |
 | A request to `localhost`, `127.0.0.1`, a `10.x` or `192.168.x` address or `169.254.169.254` is refused | Loopback, private and metadata addresses are never reachable through the proxy and cannot be allow-listed | On macOS set `sandbox.network.allow_local: true` for local ports. Otherwise run the step yourself |
 | A test suite that starts a local server cannot connect to it on macOS | Sandboxed commands may listen on local ports, not connect to them | Set `sandbox.network.allow_local: true` in `~/.superqode.yaml` |
-| `docker` cannot reach its daemon on macOS | Unix-domain sockets are blocked | Run the step yourself |
 | A peer agent starts and then cannot reach its provider | The agent uses a host outside its built-in list, or ignores `HTTPS_PROXY` | Check `superqode sandbox doctor` for the blocked host and add it under `sandbox.acp.<id>.hosts` |
 | A fetch or download tool refuses a URL | The host is not allow-listed, or it resolves to a private address | Allow the host as above. Private addresses stay refused |
 | A background process disappears on Linux | Background jobs end with the command that started them | Use the shell tool's background mode or a persistent shell session |
