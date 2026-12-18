@@ -115,6 +115,13 @@ class BashTool(Tool):
         # Background runs are persistent sessions: start one and hand the
         # model a session_id it can poll/write/kill via shell_session.
         if args.get("run_in_background"):
+            if ctx.sandbox_backend is not None:
+                # shell_session spawns on the host; refuse rather than escape.
+                return ToolResult(
+                    success=False,
+                    output="",
+                    error="Background shell sessions are not available in the container sandbox",
+                )
             from superqode.factory.protection import worker_boundary
 
             if worker_boundary():
@@ -195,14 +202,22 @@ class BashTool(Tool):
             return ToolResult(success=False, output="", error=str(e))
 
     @staticmethod
-    async def _spawn(command: str, cwd: Path, workspace: Path | None = None):
+    async def _spawn(
+        command: str, cwd: Path, workspace: Path | None = None, backend: Any = None
+    ):
         """Spawn a command through the shared sandboxed spawn path.
 
         The isolation policy and the filtered shell environment are applied by
         :func:`superqode.sandbox.spawn.sandboxed_shell`. When the policy needs
         an OS sandbox this host cannot provide, ``SandboxUnavailable`` is
         raised and nothing runs: there is no unconfined fallback.
+
+        ``backend`` is ``ToolContext.sandbox_backend``: when set, the command
+        runs inside that container sandbox and nothing is spawned on the host
+        except the runtime's exec client.
         """
+        if backend is not None:
+            return await backend.spawn(command, cwd)
         from superqode.sandbox.spawn import sandboxed_shell
 
         process_options = {"start_new_session": True} if os.name != "nt" else {}
@@ -238,8 +253,11 @@ class BashTool(Tool):
         return notice
 
     @staticmethod
-    async def _stop_process(process):
+    async def _stop_process(process, backend: Any = None):
         """Stop the command tree and reap it before returning to the caller."""
+        if backend is not None:
+            await backend.stop(process)
+            return
         if os.name == "nt":
             try:
                 cleanup = await asyncio.create_subprocess_exec(
@@ -275,12 +293,12 @@ class BashTool(Tool):
     ) -> ToolResult:
         """Execute command and buffer all output (original behavior)."""
         started = time.time()
-        process = await self._spawn(command, cwd, ctx.working_directory)
+        process = await self._spawn(command, cwd, ctx.working_directory, ctx.sandbox_backend)
 
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
-            await self._stop_process(process)
+            await self._stop_process(process, ctx.sandbox_backend)
             return ToolResult(
                 success=False,
                 output="",
@@ -293,7 +311,7 @@ class BashTool(Tool):
                 },
             )
         except asyncio.CancelledError:
-            await self._stop_process(process)
+            await self._stop_process(process, ctx.sandbox_backend)
             raise
 
         # Decode output
@@ -356,7 +374,7 @@ class BashTool(Tool):
         pipe. Only the bounded preview is sent to the model.
         """
         started = time.time()
-        process = await self._spawn(command, cwd, ctx.working_directory)
+        process = await self._spawn(command, cwd, ctx.working_directory, ctx.sandbox_backend)
 
         output_chunks = []  # full output for the spill file (bounded by hard cap)
         emitted_bytes = 0
@@ -415,10 +433,10 @@ class BashTool(Tool):
             # Read both streams concurrently
             await asyncio.wait_for(collect_output(), timeout=timeout)
         except asyncio.TimeoutError:
-            await self._stop_process(process)
+            await self._stop_process(process, ctx.sandbox_backend)
             timed_out = True
         except asyncio.CancelledError:
-            await self._stop_process(process)
+            await self._stop_process(process, ctx.sandbox_backend)
             raise
 
         output = "".join(output_chunks)
