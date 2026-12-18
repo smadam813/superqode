@@ -43,8 +43,10 @@ add `deny_read` paths. They cannot loosen it.
 | Linux | Bubblewrap (`bwrap`) | Install `bwrap` and enable unprivileged user namespaces. SuperQode probes once that `bwrap` can create a sandbox. `/tmp` and `/var/tmp` are shared with the host, background jobs end with the command that started them, and Git metadata protection is weaker than on macOS. |
 | Windows | None | Use WSL, or choose `danger-full-access`. |
 
-Network egress filtering through a host allow-list and a container mode are
-planned. Neither is in this release. Read the full reference, including the
+Sandboxed commands reach the network only through a
+[host allow-list](../advanced/safety-permissions.md#network). An experimental
+[container mode](../advanced/safety-permissions.md#container-mode-experimental)
+runs the shell tool in a container. Read the full reference, including the
 credential deny-list, the Git rules, the per-agent profiles for peer agents,
 the list of what is not covered and the common failures with their fixes, in
 [Safety and Permissions](../advanced/safety-permissions.md#os-sandbox).
