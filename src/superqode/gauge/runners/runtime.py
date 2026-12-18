@@ -10,6 +10,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from superqode.sandbox.spawn import sandboxed_popen
+
 from .config import TargetConfig
 
 
@@ -25,13 +27,14 @@ class AppRuntime:
         if not self.target.start_command.strip():
             return self
 
-        env = os.environ.copy()
-        env.update(self.target.env)
-        self._proc = subprocess.Popen(
+        # The start command comes from the project's verify.yaml: confine it to
+        # the project. It keeps network access because it has to serve the
+        # loopback address the layers call. SandboxUnavailable is a
+        # RuntimeError, which the verification run records as a failed layer.
+        self._proc = sandboxed_popen(
             self.target.start_command,
-            shell=True,
-            cwd=str(self.root),
-            env=env,
+            self.root,
+            extra_env=self.target.env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,

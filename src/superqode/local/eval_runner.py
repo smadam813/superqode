@@ -26,6 +26,7 @@ from superqode.agent.local_reliability import (
     lean_profile,
     repair_arguments,
 )
+from superqode.sandbox.spawn import SandboxUnavailable, sandboxed_run
 
 from .context_contract import choose_contract, guard_request, memory_fit
 from .hardware import detect_hardware
@@ -179,9 +180,12 @@ def _execute(name, args, folder):
             f"print({marker!r})\n"
         )
         try:
-            proc = subprocess.run(
+            # solution.py was written by the model under evaluation: run it
+            # confined to the task folder, with no network.
+            proc = sandboxed_run(
                 [sys.executable, "-I", "-B", "-c", program],
-                cwd=folder,
+                folder,
+                allow_network=False,
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -344,7 +348,14 @@ def _run_task(client, root, engine, runtime, task, folder, context, max_tokens):
                 messages.append(tool_message)
             if _passed(task, folder, history):
                 break
-    except (httpx.HTTPError, ValueError, KeyError, TypeError, OSError) as exc:
+    except (
+        httpx.HTTPError,
+        ValueError,
+        KeyError,
+        TypeError,
+        OSError,
+        SandboxUnavailable,
+    ) as exc:
         error = f"{type(exc).__name__}: {exc}"
     elapsed = time.perf_counter() - started
     measured_tokens = token_total if token_usage_complete else None

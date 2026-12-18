@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import threading
 
+from superqode.sandbox.spawn import plan_spawn, sandboxed_popen
+
 
 class DiagnosticSeverity(IntEnum):
     """LSP diagnostic severity levels."""
@@ -193,6 +195,7 @@ class LSPClient:
 
         # Server processes
         self._processes: Dict[str, subprocess.Popen] = {}
+        self._parent_pid_hidden = False
         self._request_id = 0
         self._pending_requests: Dict[int, asyncio.Future] = {}
 
@@ -220,7 +223,11 @@ class LSPClient:
         return self._request_id
 
     async def start_server(self, language: str) -> bool:
-        """Start a language server."""
+        """Start a language server, confined to the project by the OS sandbox.
+
+        Raises SandboxUnavailable when the isolation policy requires
+        confinement and this host cannot provide it.
+        """
         if language in self._processes:
             return True  # Already running
 
@@ -230,12 +237,21 @@ class LSPClient:
 
         try:
             # Start the language server process
-            process = subprocess.Popen(
+            # Language servers execute project-controlled code (build
+            # scripts, proc macros, plugins), so they run under the isolation
+            # policy. They speak over stdio and work offline: no network.
+            # Bubblewrap gives the server its own PID namespace, where this
+            # process's id means nothing: servers that watch it would exit.
+            self._parent_pid_hidden = (
+                plan_spawn(cmd, self.project_root, allow_network=False).backend == "bwrap"
+            )
+            process = sandboxed_popen(
                 cmd,
+                self.project_root,
+                allow_network=False,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                cwd=str(self.project_root),
             )
 
             self._processes[language] = process
@@ -269,7 +285,7 @@ class LSPClient:
             language,
             "initialize",
             {
-                "processId": os.getpid(),
+                "processId": None if self._parent_pid_hidden else os.getpid(),
                 "rootUri": f"file://{self.project_root}",
                 "capabilities": {
                     "textDocument": {

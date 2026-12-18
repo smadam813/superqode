@@ -17,6 +17,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from superqode.sandbox.policy import SandboxUnavailable
+from superqode.sandbox.spawn import sandboxed_exec
+
 logger = logging.getLogger(__name__)
 
 
@@ -299,15 +302,21 @@ class LinterRunner:
 
     async def _run_command(self, args: List[str]) -> Tuple[str, str, int]:
         """Run a command and return stdout, stderr, exit code."""
+        # The sandbox wrapper exists even when the linter does not, so look
+        # for the linter here to keep the "not found" result.
+        if shutil.which(args[0]) is None:
+            return "", f"Command not found: {args[0]}", 127
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                cwd=str(self.project_root),
+            proc = await sandboxed_exec(
+                args,
+                self.project_root,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
         except FileNotFoundError:
             return "", f"Command not found: {args[0]}", 127
+        except SandboxUnavailable as exc:
+            return "", str(exc), 126
 
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(

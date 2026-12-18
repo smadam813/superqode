@@ -71,23 +71,34 @@ def _git(root, *args, check=True):
 
 
 def _run(command, cwd, timeout):
-    from superqode.sandbox.local_sandbox import build_sandboxed_command, sandbox_available
+    from superqode.sandbox.local_sandbox import sandbox_available
+    from superqode.sandbox.spawn import SandboxUnavailable, plan_spawn, sandboxed_popen
 
-    plan = (
-        build_sandboxed_command(command, cwd, mode="workspace-write")
-        if sandbox_available()
-        else None
-    )
-    argv = plan.argv if plan is not None and plan.applied else ["/bin/sh", "-c", command]
+    # Project checks always run confined when this host can confine them. When
+    # it cannot, only the user's explicit unconfined choice lets them run:
+    # there is no silent fallback to a plain shell.
+    options = {"mode": "workspace-write"} if sandbox_available() else {}
     started = time.monotonic()
-    process = subprocess.Popen(
-        argv,
-        cwd=str(cwd),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    try:
+        plan = plan_spawn(["/bin/sh", "-c", command], cwd, **options)
+        process = sandboxed_popen(
+            command,
+            cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            **options,
+        )
+    except SandboxUnavailable as exc:
+        return {
+            "returncode": None,
+            "timed_out": False,
+            "seconds": 0.0,
+            "output_tail": str(exc)[-OUTPUT_TAIL:],
+            "sandbox": "unavailable",
+            "error": str(exc),
+        }
     try:
         output, _ = process.communicate(timeout=timeout)
         timed_out = False
@@ -100,7 +111,7 @@ def _run(command, cwd, timeout):
         "timed_out": timed_out,
         "seconds": round(time.monotonic() - started, 2),
         "output_tail": output.decode("utf-8", "replace")[-OUTPUT_TAIL:],
-        "sandbox": plan.backend if plan is not None and plan.applied else "none",
+        "sandbox": plan.backend if plan.applied else "none",
     }
 
 
@@ -168,6 +179,8 @@ def application_findings(root, *, execute=False, timeout=300, snapshot_digest=""
                         else (
                             f"Timed out after {timeout}s."
                             if result["timed_out"]
+                            else f"Not run: {result['error']}"
+                            if result.get("error")
                             else f"Exited {result['returncode']} after {result['seconds']}s."
                         )
                     ),
@@ -176,6 +189,8 @@ def application_findings(root, *, execute=False, timeout=300, snapshot_digest=""
                     else (
                         "Make the command exit once the app reports ready, or raise --timeout."
                         if result["timed_out"]
+                        else "Make an OS sandbox available on this host, then check again."
+                        if result.get("error")
                         else "Run the command locally, fix the failure shown in output_tail, then check again."
                     ),
                     evidence=result,

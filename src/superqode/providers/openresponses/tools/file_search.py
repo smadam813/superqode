@@ -19,9 +19,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from superqode.sandbox.policy import SandboxUnavailable, SandboxViolation, confine_read
+from superqode.sandbox.spawn import sandboxed_exec
 
 
 @dataclass
@@ -86,9 +90,18 @@ class FileSearchTool:
 
         # Try ripgrep first, fall back to grep
         try:
-            results = await self._search_ripgrep(query, file_pattern, use_max_results)
-        except FileNotFoundError:
-            results = await self._search_grep(query, file_pattern, use_max_results)
+            try:
+                results = await self._search_ripgrep(query, file_pattern, use_max_results)
+            except FileNotFoundError:
+                results = await self._search_grep(query, file_pattern, use_max_results)
+        except (SandboxUnavailable, SandboxViolation) as e:
+            return {
+                "success": False,
+                "error": str(e),
+                "results": [],
+                "total_matches": 0,
+                "truncated": False,
+            }
 
         return {
             "success": True,
@@ -167,6 +180,15 @@ class FileSearchTool:
         """
         full_path = self.workspace_root / file_path
 
+        try:
+            confine_read(full_path, self.workspace_root)
+        except SandboxViolation as e:
+            return {
+                "success": False,
+                "error": str(e),
+                "content": "",
+            }
+
         if not full_path.exists():
             return {
                 "success": False,
@@ -198,6 +220,17 @@ class FileSearchTool:
                 "content": "",
             }
 
+    def _search_root(self) -> Path:
+        """The workspace root, refused when it is a credential location.
+
+        Checked against the process's own policy as well as the workspace's:
+        resolved for the workspace alone, the policy exempts a workspace that
+        lies inside a denied directory, which would let a search rooted at
+        ``~/.ssh`` through.
+        """
+        confine_read(self.workspace_root)
+        return confine_read(self.workspace_root, self.workspace_root)
+
     async def _search_ripgrep(
         self,
         query: str,
@@ -217,10 +250,20 @@ class FileSearchTool:
         if file_pattern:
             cmd.extend(["--glob", file_pattern])
 
-        cmd.extend([query, str(self.workspace_root)])
+        # ``--`` ends option parsing: a query such as ``--pre=<cmd>`` is a
+        # pattern, never a ripgrep flag.
+        root = self._search_root()
+        cmd.extend(["--", query, str(root)])
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
+        # The sandbox wrapper exists even when ripgrep does not, so look for
+        # ripgrep here to keep the grep fallback.
+        if shutil.which("rg") is None:
+            raise FileNotFoundError("rg")
+
+        proc = await sandboxed_exec(
+            cmd,
+            self.workspace_root,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -277,10 +320,15 @@ class FileSearchTool:
         max_results: int,
     ) -> SearchResults:
         """Search using grep (fallback)."""
-        cmd = f"grep -rn --include='{file_pattern or '*'}' '{query}' {self.workspace_root}"
+        # An argv, never a shell line: the query and the file pattern are
+        # model values. ``--`` keeps a query starting with ``-`` a pattern.
+        root = self._search_root()
+        cmd = ["grep", "-rn", f"--include={file_pattern or '*'}", "--", query, str(root)]
 
-        proc = await asyncio.create_subprocess_shell(
+        proc = await sandboxed_exec(
             cmd,
+            self.workspace_root,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
