@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import socket
 import subprocess
 import sys
 import textwrap
@@ -152,9 +153,13 @@ def test_proxy_network_argv(tmp_path: Path) -> None:
         _run("docker", tmp_path, network="proxy")
     with pytest.raises(ValueError):
         _run("docker", tmp_path, network="host")
-    # Not implemented there: refuse, never start with an ordinary network.
-    with pytest.raises(SandboxUnavailable):
-        _run("apple-container", tmp_path, network="proxy", network_name="sbx-net")
+    apple = _run("apple-container", tmp_path, network="proxy", network_name="sbx-net")
+    assert _pairs(apple, "--network") == ["sbx-net"]
+    assert cb.network_argv("container", "rm", "n", "apple-container")[1:] == [
+        "network",
+        "delete",
+        "n",
+    ]
     assert cb.network_argv("docker", "create", "n") == [
         "docker",
         "network",
@@ -202,8 +207,10 @@ def test_proxy_start_and_close_sequence(monkeypatch, tmp_path: Path) -> None:
         egress_proxy, "endpoint_for", lambda *a, **k: egress_proxy.Endpoint(4567, None, (), "")
     )
     backend = ContainerSandboxBackend(tmp_path, image=FAKE, network="proxy")
-    assert backend.env["HTTPS_PROXY"] == f"http://{backend.relay_name}:3128"
+    assert "HTTPS_PROXY" not in backend.env
     backend.start()
+    exec_line, _ = backend._exec("true", None, None)
+    assert f"HTTPS_PROXY=http://{backend.relay_name}:3128" in exec_line
     assert cli.verbs() == ["image", "network", "run", "network", "exec", "run", "exec"]
     relay, sandbox = [call for call in cli.calls if call[1] == "run"]
     assert relay[-3:] == ["tcp", "host.docker.internal", "4567"]
@@ -584,7 +591,10 @@ def test_no_host_environment(backend) -> None:
     env = backend.shell("env").stdout
     assert "EXAMPLE_API_KEY" not in env and "sk-host-secret" not in env
     names = {line.partition("=")[0] for line in env.splitlines()}
-    assert names <= {"PATH", "HOME", "TERM", "LANG", "PWD", "SHLVL", "HOSTNAME", cb.EXEC_ID_VAR}
+    fixed = {"PATH", "HOME", "TERM", "LANG", "PWD", "SHLVL", "HOSTNAME", cb.EXEC_ID_VAR}
+    # Anything else was baked into the image (PYTHON_VERSION and the like),
+    # never copied from this machine.
+    assert not (names - fixed) & set(_REAL_ENV)
     assert backend.shell("echo $A", env={"A": "per-call"}).stdout == "per-call\n"
 
 
@@ -718,9 +728,10 @@ _DIRECT = (
 )
 
 
-def _networks(binary: str) -> list[str]:
+def _networks(kind: str, binary: str) -> list[str]:
+    listing = ["list", "--quiet"] if kind == "apple-container" else ["ls", "--format", "{{.Name}}"]
     listed = subprocess.run(
-        [binary, "network", "ls", "--format", "{{.Name}}"],
+        [binary, "network", *listing],
         env=_REAL_CLIENT_ENV,
         capture_output=True,
         text=True,
@@ -730,19 +741,49 @@ def _networks(binary: str) -> list[str]:
     return listed.stdout.split()
 
 
-@pytest.mark.parametrize("kind", ["docker", "podman"])
+def test_host_relay_forwards_only_its_subnet() -> None:
+    upstream = socket.socket()
+    upstream.bind(("127.0.0.1", 0))
+    upstream.listen(1)
+    relay = cb._HostRelay("127.0.0.1", "127.0.0.0/8", upstream.getsockname()[1])
+    refused = cb._HostRelay("127.0.0.1", "10.99.0.0/24", upstream.getsockname()[1])
+    try:
+        with socket.create_connection(("127.0.0.1", relay.port), 5) as client:
+            server, _ = upstream.accept()
+            client.sendall(b"ping")
+            assert server.recv(10) == b"ping"
+            server.sendall(b"pong")
+            assert client.recv(10) == b"pong"
+            server.close()
+        with socket.create_connection(("127.0.0.1", refused.port), 5) as outsider:
+            outsider.settimeout(5)
+            assert outsider.recv(10) == b""  # closed without reaching the proxy
+        upstream.settimeout(0.5)
+        with pytest.raises(socket.timeout):
+            upstream.accept()
+    finally:
+        relay.close()
+        refused.close()
+        upstream.close()
+
+
+@pytest.mark.parametrize("kind", ["apple-container", "docker", "podman"])
 def test_proxy_network_reaches_only_the_egress_proxy(kind, workspace, monkeypatch) -> None:
     """No route out, no outside DNS, and the one way out is the host allow-list proxy.
 
     Needs no internet: the refusals come from the proxy itself, which shows the
     path container -> relay -> host proxy is the one in use.
     """
+    # The runtime CLI needs the real HOME, which conftest replaces.
+    monkeypatch.setattr(cb, "_client_env", lambda: dict(_REAL_CLIENT_ENV))
     binary = cb.runtime_available(kind)
     if not binary or cb._cli(cb.image_argv(kind, binary, "inspect", PY_IMAGE), 60).returncode:
         pytest.skip(f"{kind} is not running here or lacks the pinned python test image")
     from superqode.sandbox import egress_proxy
 
-    monkeypatch.setattr(cb, "_client_env", lambda: dict(_REAL_CLIENT_ENV))
+    def names() -> list[str]:
+        return cb._cli(cb.list_argv(kind, binary), 30).stdout.split()
+
     monkeypatch.setenv("EXAMPLE_API_KEY", "sk-host-secret")
     egress_proxy.clear_denials()
     box = ContainerSandboxBackend(workspace, image=PY_IMAGE, runtime=kind, network="proxy")
@@ -751,15 +792,15 @@ def test_proxy_network_reaches_only_the_egress_proxy(kind, workspace, monkeypatc
         assert "blocked" in box.shell(_DIRECT).stdout
         assert "sk-host-secret" not in box.shell("env").stdout
         assert box.shell(_FETCH + "http://169.254.169.254/latest/").stdout.strip() == "HTTP 403"
-        assert box.shell(_FETCH + "http://host.docker.internal:22/").stdout.strip() == "HTTP 403"
+        assert "HTTP 403" in box.shell(_FETCH + "http://10.0.0.1/").stdout  # private range
         assert "403" in box.shell(_FETCH + "https://not-allow-listed.example/").stdout
         hosts = {denial.host for denial in egress_proxy.recent_denials()}
         assert {"169.254.169.254", "not-allow-listed.example"} <= hosts
-        assert {box.name, box.relay_name} <= set(_names(kind))
+        assert box.name in names()
     finally:
         box.close()
-    assert not {box.name, box.relay_name} & set(_names(kind))
-    assert box.network_name not in _networks(binary)
+    assert not {box.name, box.relay_name} & set(names())
+    assert box.network_name not in _networks(kind, binary)
 
 
 def test_container_gone_after_close_and_restartable(runtime: str, workspace: Path) -> None:

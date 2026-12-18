@@ -467,7 +467,7 @@ Set a pinned image in your own `~/.superqode.yaml`. Project configuration cannot
 sandbox:
   container:
     image: python@sha256:<64 hex digits>
-    runtime: docker        # optional: docker or podman
+    runtime: docker        # optional: apple-container, docker or podman
 ```
 
 `SUPERQODE_SANDBOX_IMAGE` and `SUPERQODE_SANDBOX_RUNTIME` set the same values for one run.
@@ -475,13 +475,15 @@ sandbox:
 - **Image.** The image must be pinned by digest, must already be in the local image store and must contain `python3`. SuperQode never pulls an image during a tool call.
 - **Filesystem.** The workspace is mounted read-write at its real path. The root filesystem is read-only and `/tmp` is a temporary filesystem. Your home directory is not mounted.
 - **Environment.** The container gets a fixed minimal environment. No host variable is passed in.
-- **Network.** The container is on an internal network with no route out and no outside DNS. A second small container relays one port to the egress allow-list proxy described in [Network](#network), so the same allow-list applies.
+- **Network.** The container is on an internal network with no route out and no outside DNS. A relay forwards one port to the egress allow-list proxy described in [Network](#network), so the same allow-list applies. On Docker and Podman the relay is a second small container. On Apple Container it is a listener inside SuperQode on the network's gateway address.
 - **Lifetime.** One container per workspace is created on the first command and removed when SuperQode exits. A command that times out or is cancelled has its whole process tree killed inside the container.
 - **No fallback.** With no image, no runtime or a failed start, the command is refused. It never runs on the host instead.
 
 Limits of this mode:
 
-- Docker on macOS is the only combination that has been run. The Linux path, Podman and Apple Container are untested, and the proxy network is not implemented for Apple Container.
+- Docker and Apple Container on macOS are the combinations that have been run. Linux and Podman are untested.
+- **Apple Container can reach services on your Mac.** Its network's gateway address is your Mac, so a service that listens on all interfaces, such as a development server, is reachable from the container without the proxy. Services bound to `127.0.0.1` are not reachable. Docker does not have this exposure.
+- Removing an Apple Container sandbox takes about three seconds at exit.
 - Background shell sessions are refused in container mode.
 - `:sandbox container` and `SUPERQODE_SANDBOX=container` are not recognised. Use the command-line flag.
 - Tools installed on your machine are not in the container. Choose an image that has what your project needs.

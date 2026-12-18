@@ -18,17 +18,22 @@ Network modes: ``none`` (no interfaces), ``default`` (the runtime's ordinary
 network, not an allow-list), and ``proxy``. In ``proxy`` mode the container
 joins an internal network with no route out, and a second small container (the
 relay) forwards one port to the host egress proxy, so the allow-list of
-``superqode.sandbox.egress_proxy`` is the only way out. ``proxy`` is
-implemented for Docker and Podman only.
+``superqode.sandbox.egress_proxy`` is the only way out. On Apple Container
+the network is host-only and the relay is a listener in this process, bound to
+that network's gateway address; see ``_HostRelay`` for what that exposes.
 """
 
 from __future__ import annotations
 
 import asyncio
 import atexit
+import ipaddress
+import json
 import os
 import platform
+import select
 import shutil
+import socket
 import subprocess
 import threading
 from pathlib import Path
@@ -269,11 +274,6 @@ def run_argv(
     require_pinned(image)
     if network not in NETWORKS:
         raise ValueError("network must be 'default', 'none' or 'proxy'")
-    if network == "proxy" and runtime == "apple-container":
-        raise SandboxUnavailable(
-            "The container sandbox's proxy network is not implemented for Apple Container. "
-            "Use Docker or Podman, or set the network to 'none'."
-        )
     if network == "proxy" and not network_name:
         raise ValueError("network='proxy' needs the internal network's name")
     root = str(workspace)
@@ -285,6 +285,8 @@ def run_argv(
         argv += ["--tmpfs", "/tmp", "--volume", f"{root}:{root}"]
         if network == "none":
             argv += ["--network", "none", "--no-dns"]
+        elif network == "proxy":
+            argv += ["--network", str(network_name)]
     else:
         argv += [
             "--pull",
@@ -322,11 +324,93 @@ def exec_argv(
     return [binary, "exec", "--workdir", cwd, *_env_flags(env or {}), name, "sh", "-c", command]
 
 
-def network_argv(binary: str, action: str, name: str) -> list[str]:
+def network_argv(binary: str, action: str, name: str, runtime: str = "docker") -> list[str]:
     """Create (internal: no route out, no external DNS) or remove a network."""
     if action == "create":
         return [binary, "network", "create", "--internal", name]
-    return [binary, "network", "rm", name]
+    return [binary, "network", "delete" if runtime == "apple-container" else "rm", name]
+
+
+class _HostRelay:
+    """Listener on a host-only network's gateway address, forwarding to the egress proxy.
+
+    Apple Container gives each container its own VM. On a host-only network
+    the VM can reach this Mac at the gateway address and nothing beyond it,
+    while the egress proxy listens on loopback, which a VM cannot reach. This
+    relay is the bridge: it accepts connections from that subnet only and
+    pipes each one to the proxy's loopback port.
+
+    Limit: the gateway address is this Mac. Any service here that listens on
+    all interfaces is reachable from the container directly, without the
+    proxy. Docker does not have this exposure.
+    """
+
+    def __init__(self, gateway: str, subnet: str, proxy_port: int) -> None:
+        self._subnet = ipaddress.ip_network(subnet, strict=False)
+        self._proxy_port = proxy_port
+        self._closed = threading.Event()
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            self._listener.bind((gateway, 0))
+            self._listener.listen(128)
+        except OSError:
+            self._listener.close()
+            raise
+        self._listener.settimeout(0.5)
+        self.port = self._listener.getsockname()[1]
+        threading.Thread(target=self._serve, name="superqode-sbx-relay", daemon=True).start()
+
+    def _serve(self) -> None:
+        while not self._closed.is_set():
+            try:
+                client, peer = self._listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if ipaddress.ip_address(peer[0]) not in self._subnet:
+                client.close()
+                continue
+            client.settimeout(None)
+            threading.Thread(target=self._pump, args=(client,), daemon=True).start()
+
+    def _pump(self, client: socket.socket) -> None:
+        upstream = None
+        try:
+            upstream = socket.create_connection(("127.0.0.1", self._proxy_port), 20)
+            upstream.settimeout(None)
+            peers = {client: upstream, upstream: client}
+            while peers and not self._closed.is_set():
+                ready, _, _ = select.select(list(peers), [], [], 1.0)
+                for source in ready:
+                    data = source.recv(65536)
+                    if data:
+                        peers[source].sendall(data)
+                        continue
+                    other = peers.pop(source)
+                    try:
+                        other.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    if source is upstream:
+                        peers.clear()
+                    break
+        except OSError:
+            pass
+        finally:
+            for sock in (client, upstream):
+                try:
+                    if sock is not None:
+                        sock.close()
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        self._closed.set()
+        try:
+            self._listener.close()
+        except OSError:
+            pass
 
 
 def relay_argv(
@@ -434,14 +518,22 @@ def reap_stale(runtime: str | None = None) -> list[str]:
         done = _cli(remove_argv(kind, binary, name), 60)
         if done.returncode == 0 or _gone(done.stderr):
             removed.append(name)
-    if kind != "apple-container":
-        nets = _cli(
-            [binary, "network", "ls", "--filter", f"name=^{NAME_PREFIX}", "--format", "{{.Name}}"],
-            30,
-        )
-        for name in nets.stdout.split() if nets.returncode == 0 else ():
-            if name.startswith(NAME_PREFIX) and not _owner_alive(name):
-                _cli(network_argv(binary, "rm", name), 60)
+    if kind == "apple-container":
+        listing = [binary, "network", "list", "--quiet"]
+    else:
+        listing = [
+            binary,
+            "network",
+            "ls",
+            "--filter",
+            f"name=^{NAME_PREFIX}",
+            "--format",
+            "{{.Name}}",
+        ]
+    nets = _cli(listing, 30)
+    for name in nets.stdout.split() if nets.returncode == 0 else ():
+        if name.startswith(NAME_PREFIX) and not _owner_alive(name):
+            _cli(network_argv(binary, "rm", name, kind), 60)
     return removed
 
 
@@ -521,10 +613,13 @@ class ContainerSandboxBackend(LocalSandboxBackend):
         self.name = f"{NAME_PREFIX}{os.getpid()}-{uuid4().hex[:12]}"
         self.relay_name = f"{self.name}-egress"
         self.network_name = f"{self.name}-net"
-        if network == "proxy":
-            # The relay is reached by name on the internal network.
-            proxy_url = f"http://{self.relay_name}:{RELAY_PORT}"
         self.env = container_env(env, proxy_url=proxy_url)
+        # Proxy variables for network="proxy". Set at start, once the relay's
+        # address is known, and passed on every exec.
+        self._exec_env: dict[str, str] = {}
+        self._host_relay: _HostRelay | None = None
+        # True from the first create call until everything is removed again.
+        self._dirty = False
         self._runtime_override = runtime
         self._runtime: tuple[str, str] | None = None
         self._started = False
@@ -611,9 +706,13 @@ class ContainerSandboxBackend(LocalSandboxBackend):
             )
             with _LIVE_LOCK:
                 _LIVE.add(self)
+            self._dirty = True
             try:
-                if self.network == "proxy":
+                if self.network == "proxy" and runtime == "apple-container":
+                    gateway, subnet = self._create_host_only_network(binary)
+                elif self.network == "proxy":
                     self._start_relay(runtime, binary)
+                    self._use_proxy(f"http://{self.relay_name}:{RELAY_PORT}")
                 created = _cli(argv, self.start_timeout)
                 if created.returncode:
                     raise SandboxUnavailable(
@@ -626,11 +725,54 @@ class ContainerSandboxBackend(LocalSandboxBackend):
                     raise SandboxUnavailable(
                         f"{runtime} sandbox did not become ready: {ready.stderr.strip()[-400:]}"
                     )
+                if self.network == "proxy" and runtime == "apple-container":
+                    self._start_host_relay(gateway, subnet)
             except BaseException:
                 # Timeout, Ctrl-C and failure all leave no container behind.
                 self._remove(strict=False)
                 raise
             self._started = True
+
+    def _use_proxy(self, url: str) -> None:
+        proxied = container_env(proxy_url=url)
+        self._exec_env = {key: value for key, value in proxied.items() if "prox" in key.lower()}
+
+    def _create_host_only_network(self, binary: str) -> tuple[str, str]:
+        """Create the Apple Container host-only network; return (gateway, subnet)."""
+        created = _cli(network_argv(binary, "create", self.network_name), self.start_timeout)
+        if created.returncode:
+            raise SandboxUnavailable(
+                f"Could not create the sandbox network: {created.stderr.strip()[-400:]}"
+            )
+        shown = _cli([binary, "network", "inspect", self.network_name], 30)
+        try:
+            status = json.loads(shown.stdout)[0]["status"]
+            gateway, subnet = str(status["ipv4Gateway"]), str(status["ipv4Subnet"])
+            ipaddress.ip_address(gateway)
+            ipaddress.ip_network(subnet, strict=False)
+        except (ValueError, LookupError, TypeError) as error:
+            raise SandboxUnavailable("Could not read the sandbox network's address") from error
+        return gateway, subnet
+
+    def _start_host_relay(self, gateway: str, subnet: str) -> None:
+        """Bind the relay on the gateway address, which exists once the VM is up."""
+        from superqode.sandbox import egress_proxy
+
+        try:
+            endpoint = egress_proxy.endpoint_for()
+        except OSError as error:
+            raise SandboxUnavailable(f"The egress proxy could not start: {error}") from error
+        last: OSError | None = None
+        for _ in range(50):
+            try:
+                self._host_relay = _HostRelay(gateway, subnet, endpoint.port)
+                break
+            except OSError as error:
+                last = error
+                threading.Event().wait(0.2)
+        else:
+            raise SandboxUnavailable(f"Could not listen on the sandbox network: {last}")
+        self._use_proxy(f"http://{gateway}:{self._host_relay.port}")
 
     def _start_relay(self, runtime: str, binary: str) -> None:
         """Create the internal network and the relay to the host egress proxy.
@@ -707,14 +849,19 @@ class ContainerSandboxBackend(LocalSandboxBackend):
     def _remove(self, *, strict: bool) -> None:
         with self._lock:
             self._started = False
-            if self._runtime is None:
+            if self._runtime is None or not self._dirty:
                 return
             runtime, binary = self._runtime
             failure: str | None = None
+            self._exec_env = {}
+            if self._host_relay is not None:
+                self._host_relay.close()
+                self._host_relay = None
             cleanup = [remove_argv(runtime, binary, self.name)]
-            if self.network == "proxy" and runtime != "apple-container":
-                cleanup.append(remove_argv(runtime, binary, self.relay_name))
-                cleanup.append(network_argv(binary, "rm", self.network_name))
+            if self.network == "proxy":
+                if runtime != "apple-container":
+                    cleanup.append(remove_argv(runtime, binary, self.relay_name))
+                cleanup.append(network_argv(binary, "rm", self.network_name, runtime))
             # Every step runs even when an earlier one fails.
             for argv in cleanup:
                 try:
@@ -730,6 +877,7 @@ class ContainerSandboxBackend(LocalSandboxBackend):
                 if strict:
                     raise RuntimeError(failure)
                 return
+            self._dirty = False
             with _LIVE_LOCK:
                 _LIVE.discard(self)
 
@@ -755,7 +903,7 @@ class ContainerSandboxBackend(LocalSandboxBackend):
             raise NotADirectoryError(str(cwd or "."))
         exec_id = uuid4().hex
         container_env(env)  # validates names; per-call values are passed as given
-        call_env = {**(env or {}), EXEC_ID_VAR: exec_id}
+        call_env = {**self._exec_env, **(env or {}), EXEC_ID_VAR: exec_id}
         binary = self._resolve_runtime()[1]
         return exec_argv(binary, self.name, command, cwd=str(workdir), env=call_env), exec_id
 
