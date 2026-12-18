@@ -392,6 +392,9 @@ def build_sandboxed_argv(
     writable = _writable_roots(root, mode, policy, extra_writable)
     git = git_metadata(root) if mode == MODE_WORKSPACE_WRITE else None
     if git is not None:
+        if backend == "bwrap":
+            # bwrap can only protect a file that exists; see pin_commondir.
+            git.pin_commondir()
         git.check_untampered()
     # Sandboxed work may not create the workspace's .git: host-side git would
     # then run whatever config it wrote there.
@@ -480,7 +483,9 @@ def build_sandboxed_argv(
             modules = gitdir / "modules"
             if modules.is_dir():
                 for head in sorted(modules.rglob("HEAD")):
-                    protected += [head.parent / n for n in ("config", "config.worktree", "hooks")]
+                    protected += [
+                        head.parent / n for n in ("config", "config.worktree", "hooks", "commondir")
+                    ]
         for path in dict.fromkeys(protected):
             if path.is_symlink():
                 continue
