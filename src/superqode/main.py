@@ -799,9 +799,17 @@ def _apply_sandbox_flag(value: str) -> str:
     """
     from superqode.sandbox.policy import MODE_ENV, VALID_MODES, set_session_mode
 
+    import os as _os
+
+    if value == "container":
+        # Layered: the shell tool runs in a container, and everything not yet
+        # converted (file tools, MCP servers, peer agents) keeps the OS sandbox.
+        from superqode.sandbox.container_backend import CONTAINER_ENV
+
+        _os.environ[CONTAINER_ENV] = "1"
+        value = "workspace-write"
     if value not in VALID_MODES:
         return value
-    import os as _os
 
     set_session_mode(value)
     _os.environ[MODE_ENV] = value
@@ -918,6 +926,7 @@ def _apply_sandbox_flag(value: str) -> str:
             "langsmith",
             "remote",
             "workspace-write",
+            "container",
             "danger-full-access",
             "off",
         ]

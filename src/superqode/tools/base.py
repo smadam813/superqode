@@ -103,6 +103,9 @@ class ToolContext:
     invocation_id: str = ""
     # Supplied by host consent handling, never decoded from tool arguments.
     approval_receipt: Optional[Any] = None
+    # Opt-in container sandbox (superqode.sandbox.container_backend). When set,
+    # the shell tool runs commands inside it instead of spawning on the host.
+    sandbox_backend: Any = None
 
     async def emit_output(self, text: str) -> None:
         """Emit output to the callback if set."""

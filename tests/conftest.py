@@ -37,7 +37,14 @@ def _isolate_sandbox_policy(tmp_path, monkeypatch):
     """
     from superqode.sandbox import policy
 
-    for key in ("SUPERQODE_SANDBOX", "SUPERQODE_SHELL_ENV_POLICY", "SUPERQODE_SHELL_ENV_ALLOW"):
+    for key in (
+        "SUPERQODE_SANDBOX",
+        "SUPERQODE_SHELL_ENV_POLICY",
+        "SUPERQODE_SHELL_ENV_ALLOW",
+        "SUPERQODE_SANDBOX_CONTAINER",
+        "SUPERQODE_SANDBOX_IMAGE",
+        "SUPERQODE_SANDBOX_RUNTIME",
+    ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(policy, "_user_config_path", lambda: tmp_path / "no-user-config.yaml")
     monkeypatch.setattr(policy, "_session", policy._Session())
