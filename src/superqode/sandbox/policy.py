@@ -113,6 +113,15 @@ def pin_protected_paths(roots: Iterable[Path], *, files: bool = True) -> tuple[P
                     stream.write("{}\n")
             else:
                 path.mkdir(parents=True, exist_ok=True)
+        except FileExistsError as exc:
+            # Another command starting at the same moment created it first,
+            # which is as good. A link planted there is not.
+            if path.is_symlink() or not path.is_file():
+                raise SandboxUnavailable(
+                    f"The sandbox cannot protect {path}, which would be writable to this "
+                    f"command: something else is in its place ({exc}). The command was not run."
+                ) from exc
+            continue
         except OSError as exc:
             raise SandboxUnavailable(
                 f"The sandbox cannot protect {path}, which would be writable to this command, "

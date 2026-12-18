@@ -329,6 +329,31 @@ def test_a_writable_home_does_not_expose_the_users_configuration(home, existing)
     assert resolve_policy(home).mode == "workspace-write"
 
 
+def test_two_commands_starting_together_can_both_pin_the_config(home, monkeypatch):
+    from superqode.sandbox import policy
+
+    real_open = os.open
+
+    def racing(path, flags, mode=0o777, **kwargs):
+        if flags & os.O_EXCL and not Path(path).exists():
+            Path(path).write_text("{}\n")  # the other command got there first
+        return real_open(path, flags, mode, **kwargs)
+
+    monkeypatch.setattr(policy.os, "open", racing)
+    policy.pin_protected_paths([home])
+    assert (home / ".superqode.yaml").read_text() == "{}\n"
+
+
+def test_a_link_in_place_of_the_config_is_still_refused(home):
+    from superqode.sandbox import policy
+    from superqode.sandbox.local_sandbox import SandboxUnavailable
+
+    (home / ".superqode.yaml").symlink_to(home / "elsewhere.yaml")
+    with pytest.raises(SandboxUnavailable, match="something else is in its place"):
+        policy.pin_protected_paths([home])
+    assert not (home / "elsewhere.yaml").exists()
+
+
 # -- local services ------------------------------------------------------------
 
 
