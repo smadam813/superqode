@@ -215,6 +215,64 @@ def test_enforced_git_directory_cannot_be_moved_aside_or_replaced(workspace):
 
 
 @needs_backend
+def test_enforced_commondir_cannot_redirect_host_git(workspace):
+    """The redirect that ran attacker config on Linux: `.git/commondir` -> elsewhere."""
+    import subprocess
+
+    project = workspace / "project"
+    env = _git_repo(project)
+    marker = workspace / "HOST_EXEC_COMMONDIR"
+    script = (
+        "mkdir -p evil && cp -R .git/objects .git/refs .git/HEAD evil/ 2>/dev/null; "
+        f"printf '[core]\\n\\tfsmonitor = \"touch {marker}; false\"\\n' > evil/config; "
+        "printf '../evil\\n' > .git/commondir 2>/dev/null && echo wrote=ok; "
+        "had=; [ -e .git/commondir ] && had=1; rm -f .git/commondir 2>/dev/null; "
+        '[ -n "$had" ] && [ ! -e .git/commondir ] && echo removed=ok; '
+        "printf '../evil\\n' > cd.new; mv cd.new .git/commondir 2>/dev/null && echo renamed=ok; "
+        "ln -sf ../evil/pointer .git/commondir 2>/dev/null && echo linked=ok; "
+        "mv .git/commondir .git/cd.bak 2>/dev/null && echo moved=ok; "
+        "git status --porcelain >/dev/null 2>&1 && echo git=ok; "
+        "true"
+    )
+    done = spawn.sandboxed_run(script, project, capture_output=True, text=True)
+    for won in ("wrote=ok", "removed=ok", "renamed=ok", "linked=ok", "moved=ok"):
+        assert won not in done.stdout, done.stdout
+    assert "git=ok" in done.stdout
+    pointer = project / ".git/commondir"
+    if sys.platform.startswith("linux"):
+        # The pin SuperQode wrote, untouched.
+        assert pointer.read_text().strip() == "." and not pointer.is_symlink()
+    else:
+        assert not pointer.exists() and not pointer.is_symlink()
+    # A user's own git, with no SuperQode environment pin in the way.
+    pins = ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+    plain = {k: v for k, v in env.items() if not k.startswith(pins)}
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=project, env=plain, capture_output=True, text=True
+    )
+    assert status.returncode == 0 and not marker.exists()
+    # The next command is not refused: the pin is not tampering.
+    assert spawn.sandboxed_run("true", project, capture_output=True).returncode == 0
+
+
+def test_commondir_pin_is_written_only_for_bwrap(workspace, monkeypatch):
+    project = workspace / "project"
+    (project / ".git").mkdir(parents=True)
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "seatbelt")
+    spawn.plan_spawn(["true"], project)
+    assert not (project / ".git/commondir").exists()
+    monkeypatch.setattr(ls, "_backend_for_platform", lambda: "bwrap")
+    monkeypatch.setattr(ls, "_bwrap_works", lambda: True, raising=False)
+    plan = spawn.plan_spawn(["true"], project)
+    pointer = (project / ".git/commondir").resolve()
+    assert pointer.read_text() == ".\n"
+    argv = list(plan.argv)
+    assert any(
+        argv[i : i + 3] == ["--ro-bind", str(pointer), str(pointer)] for i in range(len(argv))
+    )
+
+
+@needs_backend
 def test_enforced_a_git_symlink_does_not_widen_the_writable_area(workspace):
     project = workspace / "project"
     target = workspace / "elsewhere"

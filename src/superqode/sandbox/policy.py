@@ -391,24 +391,64 @@ class GitMetadata:
     dirs: tuple[Path, ...] = ()
     protected: tuple[Path, ...] = ()
 
+    def _unpinned(self) -> tuple[Path, ...]:
+        """Git directories that are not a linked worktree's own entry.
+
+        A linked worktree's entry (the first of two) carries a real
+        ``commondir``. Every other one is a repository's main git directory,
+        where that file has no business pointing anywhere else.
+        """
+        return self.dirs[1:] if len(self.dirs) == 2 else self.dirs
+
     def check_untampered(self) -> None:
-        """Refuse to continue when an ordinary repository has grown pointer files.
+        """Refuse to continue when a repository's git directory has grown pointer files.
 
         ``commondir`` and ``gitdir`` belong only in a linked worktree's entry.
-        In a plain ``.git`` they redirect git to another directory's config.
-        macOS denies creating them; Linux mounts cannot, so this catches it
+        In a main git directory a ``commondir`` redirects git to another
+        directory's config. The only one accepted there is SuperQode's own
+        pin, which names the directory itself (see ``pin_commondir``). macOS
+        denies creating these files; this catches whatever got past on Linux
         before the next command runs.
         """
-        if len(self.dirs) != 1:
-            return
-        for name in ("commondir", "gitdir"):
-            path = self.dirs[0] / name
-            if path.exists() or path.is_symlink():
-                raise SandboxViolation(
-                    f"{path} should not exist in this repository. It redirects git to another "
-                    "directory's configuration and was probably written by an earlier command. "
-                    "Inspect and remove it before running git here."
-                )
+        for root in self._unpinned():
+            pointer = root / "commondir"
+            if (pointer.exists() or pointer.is_symlink()) and not _is_commondir_pin(pointer):
+                raise SandboxViolation(_POINTER_MESSAGE.format(path=pointer))
+        if len(self.dirs) == 1:
+            pointer = self.dirs[0] / "gitdir"
+            if pointer.exists() or pointer.is_symlink():
+                raise SandboxViolation(_POINTER_MESSAGE.format(path=pointer))
+
+    def pin_commondir(self) -> tuple[Path, ...]:
+        """Occupy ``commondir`` in each main git directory. Returns files created.
+
+        A mount can protect only what exists, so on Linux sandboxed work could
+        create ``.git/commondir`` and point host-side git at a config of its
+        choosing. Writing the file first, with ``.`` (this directory) as its
+        content, leaves git's behaviour unchanged and gives the sandbox an
+        existing file to mount read-only. The file is left in place: removing
+        it would reopen the gap for any command still running.
+
+        Never follows or replaces what is already there; ``check_untampered``
+        judges that. A directory that cannot be written is skipped.
+        """
+        created: list[Path] = []
+        roots = list(self._unpinned())
+        for root in self.dirs:
+            modules = root / "modules"
+            if modules.is_dir():
+                roots += [head.parent for head in sorted(modules.rglob("HEAD"))]
+        for root in dict.fromkeys(roots):
+            pointer = root / "commondir"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                handle = os.open(pointer, flags, 0o644)
+            except OSError:
+                continue
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                stream.write(COMMONDIR_PIN + "\n")
+            created.append(pointer)
+        return tuple(created)
 
     def guards(self, target: Path, workspace: Path) -> bool:
         """True when writing *target* would create or replace a git directory.
@@ -433,6 +473,24 @@ class GitMetadata:
                 parts = target.relative_to(modules).parts
                 if "hooks" in parts or (parts and parts[-1] in _GIT_CONFIG_NAMES):
                     return True
+        return False
+
+
+#: Content of SuperQode's ``commondir`` pin: git reads it as "this directory".
+COMMONDIR_PIN = "."
+_POINTER_MESSAGE = (
+    "{path} should not exist in this repository. It redirects git to another "
+    "directory's configuration and was probably written by an earlier command. "
+    "Inspect and remove it before running git here."
+)
+
+
+def _is_commondir_pin(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip() == COMMONDIR_PIN
+    except OSError:
         return False
 
 

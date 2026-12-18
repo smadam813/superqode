@@ -174,7 +174,8 @@ can only protect files that already exist when the command starts:
 - An existing `config`, `config.worktree` and `hooks` are read-only. A missing `hooks` directory is replaced by an empty read-only one, which can leave an empty `hooks` directory behind.
 - Metadata of submodules that exist when the command starts is protected. Metadata of a submodule the command itself adds is not.
 - A shell command can create a `.git` in a workspace root that has none. The in-process file tools still refuse.
-- A command can create `commondir` or `gitdir` pointer files in an ordinary repository. SuperQode checks for them before the next command and refuses to run until you remove them.
+- **SuperQode writes a `commondir` file into the repository.** A `commondir` file redirects Git to another directory's `config`, and Bubblewrap cannot stop a command creating one. Before the first sandboxed command, SuperQode creates `.git/commondir` with the single line `.`, which Git reads as "this directory", and mounts it read-only. Git behaves as before. The file is left in place, in the main Git directory and in each submodule's. It is safe to delete when no SuperQode session is running; the next sandboxed command writes it again.
+- A `commondir` with any other content, or a `gitdir` file in an ordinary repository, makes SuperQode refuse the next command until you remove it.
 
 **Treat a workspace an agent has worked in like a checkout of untrusted code
 when you run your own Git in it.** The protections above cover the repository
